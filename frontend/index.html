@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>nerdscroll - Wikipedia Feed</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Registration Screen -->
+  <div id="registration-screen" class="screen">
+    <div class="container">
+      <h1>nerdscroll</h1>
+      <p class="subtitle">Your personalized Wikipedia feed</p>
+      <button id="get-started-btn" class="primary-btn">Get Started</button>
+    </div>
+  </div>
+
+  <!-- Category Selection Screen -->
+  <div id="category-screen" class="screen hidden">
+    <div class="container">
+      <h2>Select your interests</h2>
+      <p class="subtitle">Choose 3-10 topics you'd like to explore</p>
+      <div id="category-input-container">
+        <input type="text" id="category-input" placeholder="e.g., Quantum mechanics, Ancient Rome, Jazz">
+        <button id="add-category-btn">Add</button>
+      </div>
+      <div id="selected-categories"></div>
+      <p class="hint">Examples: Science, History, Music, Mathematics, Philosophy, Technology</p>
+      <button id="continue-btn" class="primary-btn" disabled>Continue</button>
+      <p id="category-error" class="error-msg hidden"></p>
+    </div>
+  </div>
+
+  <!-- Main Feed Screen -->
+  <div id="feed-screen" class="screen hidden">
+    <header>
+      <h1>nerdscroll</h1>
+      <button id="reset-btn" class="secondary-btn">Reset Preferences</button>
+    </header>
+    <div id="feed-container"></div>
+    <div id="loading" class="hidden">Loading more articles...</div>
+    <div id="error-msg" class="error-msg hidden"></div>
+  </div>
+
+  <script type="module" src="api.js"></script>
+  <script type="module" src="app.js"></script>
+</body>
+</html>
