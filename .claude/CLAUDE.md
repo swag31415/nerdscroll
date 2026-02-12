@@ -12,6 +12,8 @@ Personalized Wikipedia article feed with collaborative filtering.
 │   │   ├── middleware/       # Input validation
 │   │   ├── utils/            # Redis client, logger, shuffle
 │   │   └── types/            # TypeScript interfaces
+│   ├── tests/
+│   │   └── smoke/            # Integration smoke tests (12 tests)
 │   ├── package.json
 │   ├── .env                  # Environment config
 │   └── Dockerfile
@@ -53,6 +55,15 @@ python3 -m http.server 8080
 ```
 
 ## Testing
+
+**Smoke tests (12 integration tests):**
+```bash
+cd backend
+bun test tests/smoke              # all tests
+bun test tests/smoke/posts.test.ts  # specific suite
+```
+
+Tests verify: registration flow, category initialization, post fetching (no duplicates), engagement tracking (score boosts), Redis operations. All tests hit real Redis + Wikipedia API (no mocks).
 
 **Health check:**
 ```bash

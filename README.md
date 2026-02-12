@@ -126,6 +126,8 @@ backend/
 │   ├── middleware/      # Validation
 │   ├── utils/           # Helpers
 │   └── types/           # TypeScript types
+├── tests/
+│   └── smoke/           # Integration tests
 ├── package.json
 └── .env
 
@@ -137,6 +139,36 @@ frontend/
 ```
 
 ## Testing
+
+### Smoke Tests
+
+Run integration tests that verify core functionality with real Redis and Wikipedia API:
+
+```bash
+cd backend
+
+# Run all smoke tests (12 tests)
+bun test tests/smoke
+
+# Run specific test suite
+bun test tests/smoke/registration.test.ts
+bun test tests/smoke/posts.test.ts
+bun test tests/smoke/engagement.test.ts
+```
+
+**Test Coverage:**
+- ✅ User registration and initialization
+- ✅ Category validation and article fetching
+- ✅ Post batching with no duplicates
+- ✅ Engagement tracking and score boosting
+- ✅ Redis operations and state management
+
+Tests hit real services (no mocks) and verify:
+- Articles are fetched from Wikipedia
+- No duplicate posts across batches
+- Seen posts are never re-served
+- Engagement increases category scores
+- Candidate pool management works correctly
 
 ### Manual Testing
 
