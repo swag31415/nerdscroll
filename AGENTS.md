@@ -71,7 +71,7 @@ curl http://localhost:3000/api/health
 ```
 
 **Manual flow:**
-1. Open frontend → Get Started
+1. Open frontend -> Get Started
 2. Select 3-10 categories
 3. Scroll feed, like articles
 4. Verify recommendations improve
