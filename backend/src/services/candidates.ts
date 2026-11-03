@@ -52,7 +52,7 @@ export async function initializeUser(userId: string, categories: string[]): Prom
   const randomFetchSize = parseInt(process.env.RANDOM_FETCH_SIZE || '100');
 
   const fetchPromises = [
-    ...useCategories.map(cat =>
+    ...useCategories.map((cat: string) =>
       wikipediaQueue.add(() => fetchCategoryArticles(cat, categoryFetchSize, userId))
         .catch(err => {
           logger.error(`Failed to fetch category ${cat}:`, err);
@@ -121,7 +121,7 @@ export async function refillCandidates(userId: string): Promise<void> {
   const randomFetchSize = parseInt(process.env.RANDOM_FETCH_SIZE || '100');
 
   const fetchPromises = [
-    ...topCategories.map(cat =>
+    ...topCategories.map((cat: string) =>
       wikipediaQueue.add(() => fetchCategoryArticles(cat, categoryFetchSize, userId))
         .catch(err => {
           logger.error(`Failed to fetch category ${cat}:`, err);

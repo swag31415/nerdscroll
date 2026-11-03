@@ -114,14 +114,14 @@ export async function fetchCategoryArticles(
 
   const members = data.query?.categorymembers || [];
 
-  const filtered = members
+  const filtered = (members as any[])
     .filter((m: any) => {
       const title = m.title || '';
       return !title.includes('(disambiguation)') &&
              !title.startsWith('List of') &&
              !title.startsWith('Index of');
     })
-    .map((m: any) => m.pageid.toString());
+    .map((m: any) => m.pageid.toString()) as string[];
 
   return shuffle(filtered).slice(0, limit);
 }

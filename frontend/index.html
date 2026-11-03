@@ -3,47 +3,76 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>nerdscroll - Wikipedia Feed</title>
+  <title>nerdscroll</title>
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
-  <!-- Registration Screen -->
-  <div id="registration-screen" class="screen">
-    <div class="container">
-      <h1>nerdscroll</h1>
-      <p class="subtitle">Your personalized Wikipedia feed</p>
-      <button id="get-started-btn" class="primary-btn">Get Started</button>
-    </div>
-  </div>
-
-  <!-- Category Selection Screen -->
-  <div id="category-screen" class="screen hidden">
-    <div class="container">
-      <h2>Select your interests</h2>
-      <p class="subtitle">Choose 3-10 topics you'd like to explore</p>
-      <div id="category-input-container">
-        <input type="text" id="category-input" placeholder="e.g., Quantum mechanics, Ancient Rome, Jazz">
-        <button id="add-category-btn">Add</button>
+  <div class="page-shell">
+    <section id="auth-screen" class="screen">
+      <div class="panel hero-panel">
+        <p class="eyebrow">Wikipedia, turned into a product</p>
+        <h1>nerdscroll</h1>
+        <p class="lede">Sign in, set your interests, and get a feed that learns from what you actually open and like.</p>
+        <div class="auth-grid">
+          <form id="register-form" class="card">
+            <h2>Create account</h2>
+            <label>Email<input id="register-email" type="email" required></label>
+            <label>Password<input id="register-password" type="password" minlength="8" required></label>
+            <button class="primary-btn" type="submit">Register</button>
+          </form>
+          <form id="login-form" class="card">
+            <h2>Sign in</h2>
+            <label>Email<input id="login-email" type="email" required></label>
+            <label>Password<input id="login-password" type="password" minlength="8" required></label>
+            <button class="secondary-btn" type="submit">Sign in</button>
+          </form>
+        </div>
+        <p id="auth-error" class="error-msg hidden"></p>
       </div>
-      <div id="selected-categories"></div>
-      <p class="hint">Examples: Science, History, Music, Mathematics, Philosophy, Technology</p>
-      <button id="continue-btn" class="primary-btn" disabled>Continue</button>
-      <p id="category-error" class="error-msg hidden"></p>
-    </div>
+    </section>
+
+    <section id="onboarding-screen" class="screen hidden">
+      <div class="panel">
+        <p class="eyebrow">Onboarding</p>
+        <h2>Pick 3-10 topics</h2>
+        <p class="lede">These initialize your interest profile before the recommender starts adapting to engagement.</p>
+        <div class="topic-builder">
+          <input id="topic-input" type="text" placeholder="Quantum mechanics, Roman history, typography">
+          <button id="add-topic-btn" class="secondary-btn">Add topic</button>
+        </div>
+        <div id="topic-list" class="chip-list"></div>
+        <button id="save-topics-btn" class="primary-btn" disabled>Save interests</button>
+        <p id="topic-error" class="error-msg hidden"></p>
+      </div>
+    </section>
+
+    <section id="feed-screen" class="screen hidden">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Personalized feed</p>
+          <h2>nerdscroll</h2>
+        </div>
+        <div class="topbar-actions">
+          <a class="ghost-link" href="analytics.html">Analytics</a>
+          <button id="logout-btn" class="secondary-btn">Log out</button>
+        </div>
+      </header>
+      <main class="feed-layout">
+        <aside class="panel rail">
+          <h3>Session</h3>
+          <p id="user-email" class="muted"></p>
+          <p class="muted">Recommendations are tracked per impression, with explanation payloads stored for analytics.</p>
+          <button id="refresh-feed-btn" class="secondary-btn">Refresh feed</button>
+        </aside>
+        <section>
+          <div id="feed-container" class="feed-stack"></div>
+          <p id="feed-empty" class="muted hidden">No recommendable content yet. If you are the admin, seed a collection from the analytics page first.</p>
+          <p id="feed-error" class="error-msg hidden"></p>
+        </section>
+      </main>
+    </section>
   </div>
 
-  <!-- Main Feed Screen -->
-  <div id="feed-screen" class="screen hidden">
-    <header>
-      <h1>nerdscroll</h1>
-      <button id="reset-btn" class="secondary-btn">Reset Preferences</button>
-    </header>
-    <div id="feed-container"></div>
-    <div id="loading" class="hidden">Loading more articles...</div>
-    <div id="error-msg" class="error-msg hidden"></div>
-  </div>
-
-  <script type="module" src="api.js"></script>
   <script type="module" src="app.js"></script>
 </body>
 </html>

@@ -1,21 +1,22 @@
 # nerdscroll
 
-A personalized Wikipedia article feed powered by collaborative filtering and category hierarchy matching.
+A multi-user Wikipedia recommendation product with session auth, a SQLite-backed content/event model, admin-curated seed collections, a content-based feed, and an analytics page that explains what was recommended and why.
 
 ## Features
 
-- **Smart Recommendations**: Articles selected based on your interests and engagement patterns
-- **Category Learning**: Algorithm learns from your likes and clicks to improve suggestions
-- **Hierarchy Matching**: Uses Wikipedia's category tree to find related articles
-- **No Repeats**: Never see the same article twice
-- **Infinite Scroll**: Seamless browsing experience
+- **Multi-user auth**: Email/password accounts with session cookies and admin role support
+- **Durable system of record**: A Nerdscroll-owned SQLite file (`bun:sqlite`) stores users, profiles, collections, content, impressions, and engagement events
+- **Curated ingestion**: Admins create collections, ingest seed articles/categories from Wikipedia, and publish content globally
+- **Content-based ranking**: Feed ranks published content against per-user topic and keyword weights
+- **Analytics**: Personal transparency page plus admin funnel/inventory/collection performance views
 
 ## Architecture
 
-- **Backend**: Bun + Hono (lightweight, fast web framework)
-- **Cache/State**: Redis (user preferences, candidate pools, article metadata)
-- **Frontend**: Vanilla JavaScript (no frameworks)
-- **External API**: Wikipedia MediaWiki Action API + REST API
+- **Backend**: Bun + Hono
+- **System of record**: SQLite via `bun:sqlite` (WAL mode, schema versioned with `PRAGMA user_version`)
+- **Cache / rate-limited integration support**: Redis + queued Wikipedia fetches
+- **Frontend**: Static vanilla JS (`index.html` + `analytics.html`)
+- **External API**: Wikipedia MediaWiki Action API
 
 ## Quick Start
 
@@ -28,14 +29,17 @@ A personalized Wikipedia article feed powered by collaborative filtering and cat
 
 1. **Start Redis**:
    ```bash
-   docker run -d -p 6379:6379 redis:7-alpine
+   docker compose up redis -d
    ```
 
 2. **Start Backend**:
    ```bash
    cd backend
    bun install
-   bun run dev
+    export SQLITE_PATH=./data/nerdscroll.sqlite   # default; created on first start
+    export REDIS_URL=redis://localhost:6379
+    export ADMIN_EMAILS=admin@example.com
+    bun run dev
    ```
    Backend will be running at `http://localhost:3000`
 
@@ -56,6 +60,7 @@ docker-compose up --build
 This starts:
 - Backend API at `http://localhost:3000`
 - Redis at `localhost:6379`
+- SQLite at `./data/nerdscroll.sqlite` (bind-mounted into the backend at `/app/data`)
 
 Then serve the frontend with any static file server.
 
@@ -66,55 +71,55 @@ Then serve the frontend with any static file server.
 GET /api/health
 ```
 
-### User Registration
+### Auth
 ```
-POST /api/profile/register
-Body: { userId: "uuid-v4" }
-```
-
-### Set Categories
-```
-POST /api/profile/:userId/categories
-Body: { categories: ["Science", "History", "Music"] }
+POST /api/auth/register
+POST /api/auth/login
+POST /api/auth/logout
+GET /api/me
 ```
 
-### Get Posts (Batch)
+### Feed / preferences
 ```
-GET /api/posts/batch?userId={uuid}&count={n}
-```
-
-### Record Engagement
-```
-POST /api/engagement
-Body: { userId: "uuid", postId: "123", action: "like"|"click", timeSpent: 30 }
+POST /api/preferences/onboarding
+GET /api/feed?count=10
+POST /api/feed/engagement
 ```
 
-### Reset User
+### Analytics
 ```
-POST /api/profile/:userId/reset
+GET /api/analytics/me/summary
+GET /api/analytics/admin/overview
+```
+
+### Admin curation
+```
+GET /api/admin/collections
+POST /api/admin/collections
+POST /api/admin/collections/:id/items
+POST /api/admin/collections/:id/publish
 ```
 
 ## Configuration
 
-Environment variables (see `backend/.env`):
+Environment variables:
 
 - `PORT`: Server port (default: 3000)
+- `SQLITE_PATH`: SQLite database file (default: `./data/nerdscroll.sqlite`, relative to the working directory; gitignored)
 - `REDIS_URL`: Redis connection URL
+- `FRONTEND_ORIGIN`: Allowed frontend origin for cookie-backed CORS
+- `ADMIN_EMAILS`: Comma-separated admin email allowlist
 - `WIKIPEDIA_QUEUE_CONCURRENCY`: Max concurrent Wikipedia API requests (default: 10)
-- `CANDIDATE_MIN_SIZE`: Trigger refill threshold (default: 300)
-- `CANDIDATE_MAX_SIZE`: Max candidate pool size (default: 10000)
-- `BATCH_DEFAULT_SIZE`: Default posts per batch (default: 20)
+- `CATEGORY_SEED_FETCH_LIMIT`: Max articles pulled when ingesting a category
+- `FEED_BATCH_DEFAULT_SIZE`: Default posts per batch
 
-## Algorithm Overview
+## Recommender Overview
 
-1. **Initialization**: Fetch articles from user's selected categories + random articles
-2. **Scoring**: Articles scored based on:
-   - Direct category match (strongest signal)
-   - Category hierarchy match (via Wikipedia's category tree)
-   - Random exploration factor (for diversity)
-3. **Selection**: Weighted random selection based on scores
-4. **Learning**: User engagement (likes/clicks) boosts related category scores
-5. **Refill**: Automatically refills candidate pool when running low
+1. Admin seeds active collections from Wikipedia article titles or categories.
+2. Ingestion stores content metadata plus extracted topics/keywords in SQLite.
+3. User onboarding writes explicit interests into a durable profile.
+4. Feed scoring combines relevance, engagement alignment, quality, novelty, and exploration.
+5. Every served item becomes a durable impression row, and every click/like becomes a user event plus profile update.
 
 ## Project Structure
 
@@ -140,44 +145,39 @@ frontend/
 
 ## Testing
 
-### Smoke Tests
+### Unit Tests
 
-Run integration tests that verify core functionality with real Redis and Wikipedia API:
+Run the content-ranking unit suite:
 
 ```bash
 cd backend
-
-# Run all smoke tests (12 tests)
-bun test tests/smoke
-
-# Run specific test suite
-bun test tests/smoke/registration.test.ts
-bun test tests/smoke/posts.test.ts
-bun test tests/smoke/engagement.test.ts
+bun run test
+bun run typecheck
 ```
 
-**Test Coverage:**
-- ✅ User registration and initialization
-- ✅ Category validation and article fetching
-- ✅ Post batching with no duplicates
-- ✅ Engagement tracking and score boosting
-- ✅ Redis operations and state management
+Tests run against a throwaway SQLite file: `backend/bunfig.toml` preloads `tests/setup.ts`, which points
+`SQLITE_PATH` at a fresh temp directory before any app module loads.
 
-Tests hit real services (no mocks) and verify:
-- Articles are fetched from Wikipedia
-- No duplicate posts across batches
-- Seen posts are never re-served
-- Engagement increases category scores
-- Candidate pool management works correctly
+### Importing the Oct 12 Postgres snapshot
+
+`backend/scripts/import-postgres-snapshot.ts` is the one-time importer from the retired Postgres
+system of record. It verifies the dump hash and row counts against `audit.json`, converts types
+(double-encoded JSON, `+00` timestamps, booleans), skips expired sessions, checks per-table content
+hashes, and writes a manifest. It refuses to overwrite an existing target unless `--backup-existing`
+is passed, and leaves no file behind on failure.
+
+```bash
+bun run backend/scripts/import-postgres-snapshot.ts \
+  --source <audit sqlite> --audit <audit.json> --dump <nerdscroll.dump> \
+  --target data/nerdscroll.sqlite --manifest data/import-manifest.json
+```
 
 ### Manual Testing
 
-1. Open frontend in browser
-2. Click "Get Started" to register
-3. Select 3-10 categories (e.g., "Science", "History", "Music")
-4. Scroll through articles
-5. Like some articles
-6. Verify more articles from liked categories appear
+1. Register with an email listed in `ADMIN_EMAILS`.
+2. Open `analytics.html`, create a collection, and ingest an article or category.
+3. Open `index.html`, onboard with 3-10 interests, and load the feed.
+4. Click and like items, then return to analytics to inspect the recommendation log.
 
 ### Health Check
 
@@ -185,14 +185,10 @@ Tests hit real services (no mocks) and verify:
 curl http://localhost:3000/api/health
 ```
 
-## Performance Notes
+## Notes
 
-- Wikipedia API limited to 10 concurrent requests (configurable)
-- Articles batched in groups of 50 per request
-- Redis pipeline for bulk operations
-- Category hierarchy cached for 7 days
-- Article metadata cached for 30 days
-- User data expires after 90 days of inactivity
+- The previous Redis-only prototype routes/services remain in the repo for reference, but the active app path is the new `/api/auth`, `/api/feed`, `/api/preferences`, `/api/admin`, and `/api/analytics` surface.
+- Content ingestion is synchronous in this first implementation slice; a dedicated worker is still the next logical hardening step.
 
 ## License
 
