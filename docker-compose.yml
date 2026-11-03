@@ -1,14 +1,17 @@
-version: '3.8'
-
 services:
   backend:
     build: ./backend
     ports:
-      - "3000:3000"
+      - "3080:3000"
     environment:
       - REDIS_URL=redis://redis:6379
+      - SQLITE_PATH=/app/data/nerdscroll.sqlite
+      - FRONTEND_ORIGIN=http://localhost:8086
       - PORT=3000
       - NODE_ENV=production
+      - ADMIN_EMAILS=admin@example.com
+    volumes:
+      - ./data:/app/data
     depends_on:
       - redis
     restart: unless-stopped
@@ -17,7 +20,7 @@ services:
     image: redis:7-alpine
     command: redis-server --maxmemory 256mb --maxmemory-policy volatile-lru --save 60 1000
     ports:
-      - "6379:6379"
+      - "6381:6379"
     volumes:
       - redis-data:/data
     restart: unless-stopped

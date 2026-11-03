@@ -4,3 +4,8 @@ node_modules/
 .DS_Store
 bun.lockb
 dist/
+
+# SQLite system of record
+data/
+backend/data/
+*.sqlite*
