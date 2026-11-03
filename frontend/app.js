@@ -145,7 +145,9 @@ class NerdScrollApp {
       const empty = document.getElementById('feed-empty');
       empty.classList.toggle('hidden', posts.length > 0);
       if (posts.length === 0) {
-        empty.textContent = inventory.refillFailed
+        empty.textContent = inventory.refillPending
+          ? 'Fresh Wikipedia recommendations are being prepared by another request. Refresh in a moment.'
+          : inventory.refillFailed
           ? 'We could not reach Wikipedia to refill this feed. Your existing recommendations are safe; refresh later.'
           : inventory.refillAttempted
           ? 'This reader has caught up. We checked the active Wikipedia category collections but found no new articles yet; refresh later or ask an admin to add another category.'

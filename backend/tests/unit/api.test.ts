@@ -99,6 +99,7 @@ describe('recommendations and analytics', () => {
       unseen: 1,
       refillAttempted: false,
       refillAdded: 0,
+      refillPending: false,
       refillFailed: false,
     });
     expect(feed.posts[0].explanation).toMatchObject({ matchedTopics: ['machine learning'], collections: ['AI'] });
@@ -129,6 +130,7 @@ describe('recommendations and analytics', () => {
       unseen: 0,
       refillAttempted: false,
       refillAdded: 0,
+      refillPending: false,
       refillFailed: false,
     });
 

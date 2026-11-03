@@ -370,7 +370,7 @@ type CategoryRefillSeed = {
  * of unseen items. Article-only collections are deliberately not expanded:
  * curation remains explicit for those seeds.
  */
-export async function refillCategoryCollections(targetCount: number) {
+export async function refillCategoryCollections(targetCount: number, knownEligibleIds: Set<string>) {
   const seeds = db.query<CategoryRefillSeed, []>(`
     select distinct
       sci.collection_id,
@@ -382,6 +382,19 @@ export async function refillCategoryCollections(targetCount: number) {
     where sc.active = 1 and sci.seed_type = 'category'
     order by sci.created_at asc
   `).all();
+
+  if (seeds.length === 0) {
+    return { attempted: false, added: 0, pending: false };
+  }
+
+  const lockKey = 'nerdscroll:category-refill-lock';
+  const lockToken = crypto.randomUUID();
+  const acquired = await redis.set(lockKey, lockToken, 'EX', 60, 'NX');
+  if (acquired !== 'OK') {
+    return { attempted: true, added: 0, pending: true };
+  }
+
+  try {
 
   let added = 0;
   for (const seed of seeds) {
@@ -403,7 +416,7 @@ export async function refillCategoryCollections(targetCount: number) {
           categories: article.categories,
           collectionName: seed.collection_name,
         });
-        db.query(`
+        const link = db.query(`
           insert into seed_collection_items (
             id, collection_id, content_item_id, seed_type, seed_value,
             seed_label, created_by, created_at, updated_at
@@ -419,12 +432,24 @@ export async function refillCategoryCollections(targetCount: number) {
           nowIso(),
           nowIso(),
         );
+        // A title that was already eligible cannot replenish this reader's
+        // inventory, even if it is newly linked to this collection.
+        if (link.changes > 0 && !knownEligibleIds.has(article.id)) {
+          added += 1;
+        }
       }
     })();
-    added += hydrated.length;
   }
 
-  return { attempted: seeds.length > 0, added };
+  return { attempted: seeds.length > 0, added, pending: false };
+  } finally {
+    await redis.eval(
+      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end return 0",
+      1,
+      lockKey,
+      lockToken,
+    );
+  }
 }
 
 export async function getEligibleContent() {

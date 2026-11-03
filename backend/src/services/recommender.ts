@@ -123,14 +123,20 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
 
   const seenIds = new Set(seenRows.map((row) => row.content_item_id));
   let eligibleRows = initialEligibleRows;
-  let refill = { attempted: false, added: 0, failed: false };
+  let refill = { attempted: false, added: 0, pending: false, failed: false };
   const unseenCount = eligibleRows.filter((row) => !seenIds.has(row.id)).length;
   if (unseenCount < count) {
     try {
-      refill = { ...(await refillCategoryCollections(count - unseenCount)), failed: false };
+      refill = {
+        ...(await refillCategoryCollections(
+          count - unseenCount,
+          new Set(eligibleRows.map((row) => row.id)),
+        )),
+        failed: false,
+      };
     } catch (error) {
       logger.error('Wikipedia inventory refill failed', { message: (error as Error).message });
-      refill = { attempted: true, added: 0, failed: true };
+      refill = { attempted: true, added: 0, pending: false, failed: true };
     }
     if (refill.added > 0) {
       eligibleRows = await getEligibleContent();
@@ -218,6 +224,7 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
       unseen: eligibleRows.filter((row) => !seenIds.has(row.id)).length,
       refillAttempted: refill.attempted,
       refillAdded: refill.added,
+      refillPending: refill.pending,
       refillFailed: refill.failed,
     },
   };

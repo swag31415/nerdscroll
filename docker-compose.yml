@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     ports:
-      - "3090:3000"
+      - "${PILOT_PORT:-3090}:3000"
     environment:
       - REDIS_URL=redis://redis:6379
       - SQLITE_PATH=/app/pilot-data/nerdscroll.sqlite
@@ -12,8 +12,9 @@ services:
       - PORT=3000
       - NODE_ENV=production
       - ADMIN_EMAILS=${ADMIN_EMAILS:?Set ADMIN_EMAILS to the existing pilot admin email before starting}
+      - CATEGORY_SEED_FETCH_LIMIT=${CATEGORY_SEED_FETCH_LIMIT:-30}
     volumes:
-      - ./.pilot-data:/app/pilot-data
+      - ${PILOT_DATA_DIR:-./.pilot-data}:/app/pilot-data
     depends_on:
       - redis
     restart: unless-stopped
@@ -22,7 +23,7 @@ services:
     image: redis:7-alpine
     command: redis-server --maxmemory 256mb --maxmemory-policy volatile-lru --save 60 1000
     ports:
-      - "6390:6379"
+      - "${REDIS_PORT:-6390}:6379"
     volumes:
       - redis-data:/data
     restart: unless-stopped
