@@ -27,42 +27,43 @@ A multi-user Wikipedia recommendation product with session auth, a SQLite-backed
 
 ### Development Setup
 
-1. **Start Redis**:
-   ```bash
-   docker compose up redis -d
-   ```
+The pilot serves the frontend and API from one origin. It never needs a second
+static server or cross-origin cookie configuration.
 
-2. **Start Backend**:
+1. Create a pilot-only database outside the imported `data/` directory, then
+   start Redis and the app from the repository root:
    ```bash
-   cd backend
-   bun install
-    export SQLITE_PATH=./data/nerdscroll.sqlite   # default; created on first start
-    export REDIS_URL=redis://localhost:6379
-    export ADMIN_EMAILS=admin@example.com
-    bun run dev
+   mkdir -p .pilot-data
+   export SQLITE_PATH="$PWD/.pilot-data/nerdscroll.sqlite"
+   export REDIS_URL=redis://localhost:6390
+   export PORT=3090
+   export ADMIN_EMAILS=existing-admin@example.com
+   cd backend && bun install && bun run start
    ```
-   Backend will be running at `http://localhost:3000`
+   For the repeatable managed local stack, use the Compose instructions below
+   instead; it sets the container paths and uses host port `3090`.
 
-3. **Start Frontend**:
-   ```bash
-   cd frontend
-   python3 -m http.server 8080
-   # or use any static file server
-   ```
-   Frontend will be running at `http://localhost:8080`
+2. Open `http://localhost:3090/`. The health check is
+   `http://localhost:3090/api/health`.
 
 ### Docker Setup
 
 ```bash
-docker-compose up --build
+export ADMIN_EMAILS=existing-admin@example.com
+docker compose up --build -d
+curl --fail http://localhost:3090/api/health
 ```
 
 This starts:
-- Backend API at `http://localhost:3000`
-- Redis at `localhost:6379`
-- SQLite at `./data/nerdscroll.sqlite` (bind-mounted into the backend at `/app/data`)
+- Frontend and backend together at `http://localhost:3090`
+- Redis at `localhost:6390`
+- SQLite at `./.pilot-data/nerdscroll.sqlite` (bind-mounted into the backend at `/app/pilot-data`); this deliberately leaves the imported `data/nerdscroll.sqlite` untouched.
 
-Then serve the frontend with any static file server.
+`ADMIN_EMAILS` is intentionally required: use the email of an existing owner;
+this project does not create or disclose an admin password. To stop the pilot,
+run `docker compose down`. Its durable pilot state stays in `.pilot-data/`;
+copy that file before a destructive migration or discard that directory to reset
+the pilot. The imported `data/nerdscroll.sqlite` is never mounted.
 
 ## API Endpoints
 
@@ -104,10 +105,10 @@ POST /api/admin/collections/:id/publish
 
 Environment variables:
 
-- `PORT`: Server port (default: 3000)
+- `PORT`: Server port (default: 3000; Compose maps it to host port 3090)
 - `SQLITE_PATH`: SQLite database file (default: `./data/nerdscroll.sqlite`, relative to the working directory; gitignored)
 - `REDIS_URL`: Redis connection URL
-- `FRONTEND_ORIGIN`: Allowed frontend origin for cookie-backed CORS
+- `FRONTEND_ORIGIN`: Allowed frontend origin for cookie-backed CORS (Compose: `http://localhost:3090`)
 - `ADMIN_EMAILS`: Comma-separated admin email allowlist
 - `WIKIPEDIA_QUEUE_CONCURRENCY`: Max concurrent Wikipedia API requests (default: 10)
 - `CATEGORY_SEED_FETCH_LIMIT`: Max articles pulled when ingesting a category
@@ -174,7 +175,7 @@ bun run backend/scripts/import-postgres-snapshot.ts \
 
 ### Manual Testing
 
-1. Register with an email listed in `ADMIN_EMAILS`.
+1. Sign in with an existing account whose email is listed in `ADMIN_EMAILS`.
 2. Open `analytics.html`, create a collection, and ingest an article or category.
 3. Open `index.html`, onboard with 3-10 interests, and load the feed.
 4. Click and like items, then return to analytics to inspect the recommendation log.
@@ -182,7 +183,7 @@ bun run backend/scripts/import-postgres-snapshot.ts \
 ### Health Check
 
 ```bash
-curl http://localhost:3000/api/health
+curl http://localhost:3090/api/health
 ```
 
 ## Notes

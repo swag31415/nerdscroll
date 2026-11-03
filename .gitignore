@@ -8,4 +8,5 @@ dist/
 # SQLite system of record
 data/
 backend/data/
+.pilot-data/
 *.sqlite*

@@ -101,20 +101,29 @@ async function renderCollections() {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       const data = new FormData(form);
-      await API.addCollectionItem(
-        form.dataset.id,
-        data.get('seedType'),
-        data.get('seedValue'),
-      );
-      await Promise.all([renderCollections(), renderAdminOverview()]);
+      try {
+        const result = await API.addCollectionItem(
+          form.dataset.id,
+          data.get('seedType'),
+          data.get('seedValue'),
+        );
+        form.querySelector('button').textContent = `Ingested ${result.result.count} item${result.result.count === 1 ? '' : 's'}`;
+        await Promise.all([renderCollections(), renderAdminOverview()]);
+      } catch (error) {
+        window.alert(`Wikipedia ingestion failed: ${error.message}`);
+      }
     });
   }
 
   for (const button of list.querySelectorAll('.publish-toggle')) {
     button.addEventListener('click', async () => {
-      const active = button.dataset.active !== 'true';
-      await API.publishCollection(button.dataset.id, active);
-      await Promise.all([renderCollections(), renderAdminOverview()]);
+      try {
+        const active = button.dataset.active !== 'true';
+        await API.publishCollection(button.dataset.id, active);
+        await Promise.all([renderCollections(), renderAdminOverview()]);
+      } catch (error) {
+        window.alert(`Could not update collection: ${error.message}`);
+      }
     });
   }
 }
@@ -123,9 +132,13 @@ document.getElementById('collection-form').addEventListener('submit', async (eve
   event.preventDefault();
   const name = document.getElementById('collection-name').value;
   const description = document.getElementById('collection-description').value;
-  await API.createCollection(name, description);
-  event.target.reset();
-  await Promise.all([renderCollections(), renderAdminOverview()]);
+  try {
+    await API.createCollection(name, description);
+    event.target.reset();
+    await Promise.all([renderCollections(), renderAdminOverview()]);
+  } catch (error) {
+    window.alert(`Could not create collection: ${error.message}`);
+  }
 });
 
 renderUserAnalytics().catch((error) => {

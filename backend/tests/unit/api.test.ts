@@ -94,6 +94,13 @@ describe('recommendations and analytics', () => {
 
     const feed = await (await call('/api/feed?count=5', { cookie })).json();
     expect(feed.posts).toHaveLength(1);
+    expect(feed.inventory).toEqual({
+      eligible: 1,
+      unseen: 1,
+      refillAttempted: false,
+      refillAdded: 0,
+      refillFailed: false,
+    });
     expect(feed.posts[0].explanation).toMatchObject({ matchedTopics: ['machine learning'], collections: ['AI'] });
 
     const impression = db.query('select explanation, score_breakdown, clicked, liked from recommendation_impressions').get() as any;
@@ -114,6 +121,16 @@ describe('recommendations and analytics', () => {
     expect(db.query('select clicked, liked from recommendation_impressions').get()).toEqual({ clicked: 1, liked: 1 });
     const profile = db.query('select topic_weights from user_profiles where user_id = ?').get(adminId) as any;
     expect(JSON.parse(profile.topic_weights)['data science']).toBeCloseTo(3.5);
+
+    const exhausted = await (await call('/api/feed?count=5', { cookie })).json();
+    expect(exhausted.posts).toEqual([]);
+    expect(exhausted.inventory).toEqual({
+      eligible: 1,
+      unseen: 0,
+      refillAttempted: false,
+      refillAdded: 0,
+      refillFailed: false,
+    });
 
     const missing = await call('/api/feed/engagement', {
       method: 'POST', cookie, body: JSON.stringify({ contentItemId: 'nope', eventType: 'click' }),

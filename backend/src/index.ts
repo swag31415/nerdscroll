@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { serveStatic } from 'hono/bun';
 import { cors } from 'hono/cors';
 import { logger as requestLogger } from 'hono/logger';
 import { env } from './config';
@@ -32,6 +33,11 @@ app.route('/api/feed', feed);
 app.route('/api/preferences', preferences);
 app.route('/api/analytics', analytics);
 app.route('/api/admin', admin);
+
+// The local pilot is intentionally one origin: it avoids fragile cookie/CORS
+// configuration and makes the frontend work from the same managed process.
+app.get('/', serveStatic({ root: '../frontend', rewriteRequestPath: () => 'index.html' }));
+app.use('/*', serveStatic({ root: '../frontend' }));
 
 app.get('/api/me', (c) => {
   const user = c.get('user');

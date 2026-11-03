@@ -141,9 +141,16 @@ class NerdScrollApp {
     }
 
     try {
-      const { posts } = await API.getFeed(10);
+      const { posts, inventory } = await API.getFeed(10);
       const empty = document.getElementById('feed-empty');
       empty.classList.toggle('hidden', posts.length > 0);
+      if (posts.length === 0) {
+        empty.textContent = inventory.refillFailed
+          ? 'We could not reach Wikipedia to refill this feed. Your existing recommendations are safe; refresh later.'
+          : inventory.refillAttempted
+          ? 'This reader has caught up. We checked the active Wikipedia category collections but found no new articles yet; refresh later or ask an admin to add another category.'
+          : 'No unseen recommendations are available. An admin can add a Wikipedia category collection to enable automatic refill.';
+      }
       this.renderPosts(posts);
     } catch (error) {
       this.showError('feed-error', error.message);
@@ -181,13 +188,22 @@ class NerdScrollApp {
       this.articleStartTimes.set(post.id, Date.now());
 
       article.querySelector('.like-button').addEventListener('click', async () => {
-        await API.recordEngagement(post.id, 'like', this.getDwell(post.id));
-        await this.loadFeed(true);
+        try {
+          await API.recordEngagement(post.id, 'like', this.getDwell(post.id));
+          article.querySelector('.like-button').textContent = 'Liked';
+          article.querySelector('.like-button').disabled = true;
+        } catch (error) {
+          this.showError('feed-error', error.message);
+        }
       });
 
       article.querySelector('.read-button').addEventListener('click', async () => {
-        await API.recordEngagement(post.id, 'click', this.getDwell(post.id));
-        window.open(post.canonicalUrl, '_blank', 'noopener');
+        try {
+          await API.recordEngagement(post.id, 'click', this.getDwell(post.id));
+          window.open(post.canonicalUrl, '_blank', 'noopener');
+        } catch (error) {
+          this.showError('feed-error', error.message);
+        }
       });
 
       container.appendChild(article);

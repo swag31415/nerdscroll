@@ -11,8 +11,7 @@ feed.get('/', async (c) => {
   }
 
   const requestedCount = Number.parseInt(c.req.query('count') || '', 10);
-  const posts = await getFeed(user, Number.isFinite(requestedCount) ? requestedCount : undefined);
-  return c.json({ posts });
+  return c.json(await getFeed(user, Number.isFinite(requestedCount) ? requestedCount : undefined));
 });
 
 feed.post('/engagement', async (c) => {

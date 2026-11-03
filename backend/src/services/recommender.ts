@@ -2,7 +2,8 @@ import { env } from '../config';
 import type { AuthenticatedUser, ContentRecord, RecommendationResult, ScoreBreakdown, TopicWeightMap } from '../types';
 import { db, nowIso, toIsoTimestamp, toJson } from '../utils/db';
 import { parseJsonValue } from '../utils/json';
-import { getEligibleContent, toContentRecord } from './content';
+import { logger } from '../utils/logger';
+import { getEligibleContent, refillCategoryCollections, toContentRecord } from './content';
 
 function clamp(value: number, min = 0, max = 1) {
   return Math.max(min, Math.min(value, max));
@@ -109,7 +110,7 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
     requestedCount || env.feedBatchDefaultSize,
     env.feedBatchMaxSize,
   );
-  const [profile, eligibleRows, servedTopicCounts, seenRows] = await Promise.all([
+  const [profile, initialEligibleRows, servedTopicCounts, seenRows] = await Promise.all([
     loadUserProfile(user.id),
     getEligibleContent(),
     loadServedTopicCounts(user.id),
@@ -121,6 +122,20 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
   ]);
 
   const seenIds = new Set(seenRows.map((row) => row.content_item_id));
+  let eligibleRows = initialEligibleRows;
+  let refill = { attempted: false, added: 0, failed: false };
+  const unseenCount = eligibleRows.filter((row) => !seenIds.has(row.id)).length;
+  if (unseenCount < count) {
+    try {
+      refill = { ...(await refillCategoryCollections(count - unseenCount)), failed: false };
+    } catch (error) {
+      logger.error('Wikipedia inventory refill failed', { message: (error as Error).message });
+      refill = { attempted: true, added: 0, failed: true };
+    }
+    if (refill.added > 0) {
+      eligibleRows = await getEligibleContent();
+    }
+  }
   const requestId = crypto.randomUUID();
 
   const ranked = eligibleRows
@@ -186,7 +201,7 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
     }
   })();
 
-  return ranked.map<RecommendationResult>((item) => ({
+  const posts = ranked.map<RecommendationResult>((item) => ({
     id: item.content.id,
     title: item.content.title,
     summary: item.content.summary,
@@ -195,6 +210,17 @@ export async function getFeed(user: AuthenticatedUser, requestedCount?: number) 
     explanation: item.explanation,
     scoreBreakdown: item.scoreBreakdown,
   }));
+
+  return {
+    posts,
+    inventory: {
+      eligible: eligibleRows.length,
+      unseen: eligibleRows.filter((row) => !seenIds.has(row.id)).length,
+      refillAttempted: refill.attempted,
+      refillAdded: refill.added,
+      refillFailed: refill.failed,
+    },
+  };
 }
 
 export async function recordEngagement(

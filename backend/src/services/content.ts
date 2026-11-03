@@ -358,6 +358,75 @@ export async function ingestSeed(input: {
   };
 }
 
+type CategoryRefillSeed = {
+  collection_id: string;
+  collection_name: string;
+  seed_value: string;
+  created_by: string;
+};
+
+/**
+ * Refill an active category-backed collection only after a reader has run out
+ * of unseen items. Article-only collections are deliberately not expanded:
+ * curation remains explicit for those seeds.
+ */
+export async function refillCategoryCollections(targetCount: number) {
+  const seeds = db.query<CategoryRefillSeed, []>(`
+    select distinct
+      sci.collection_id,
+      sc.name as collection_name,
+      sci.seed_value,
+      sci.created_by
+    from seed_collection_items sci
+    join seed_collections sc on sc.id = sci.collection_id
+    where sc.active = 1 and sci.seed_type = 'category'
+    order by sci.created_at asc
+  `).all();
+
+  let added = 0;
+  for (const seed of seeds) {
+    if (added >= targetCount) break;
+    const pageIds = await fetchCategoryArticles(
+      seed.seed_value,
+      Math.min(env.categorySeedFetchLimit, targetCount - added),
+      `collection:${seed.collection_id}:${seed.seed_value}`,
+    );
+    const hydrated = await hydrateContentFromCache(pageIds);
+
+    db.transaction(() => {
+      for (const article of hydrated) {
+        upsertContentItem({
+          pageId: article.id,
+          title: article.title,
+          summary: article.summary,
+          thumbnail: article.thumbnail,
+          categories: article.categories,
+          collectionName: seed.collection_name,
+        });
+        db.query(`
+          insert into seed_collection_items (
+            id, collection_id, content_item_id, seed_type, seed_value,
+            seed_label, created_by, created_at, updated_at
+          ) values (?, ?, ?, 'category', ?, ?, ?, ?, ?)
+          on conflict do nothing
+        `).run(
+          crypto.randomUUID(),
+          seed.collection_id,
+          article.id,
+          seed.seed_value,
+          seed.seed_value,
+          seed.created_by,
+          nowIso(),
+          nowIso(),
+        );
+      }
+    })();
+    added += hydrated.length;
+  }
+
+  return { attempted: seeds.length > 0, added };
+}
+
 export async function getEligibleContent() {
   return db.query<{
     id: string;
