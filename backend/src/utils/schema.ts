@@ -123,8 +123,8 @@ const migrations: string[][] = [
     `create index idx_seed_collection_items_collection on seed_collection_items(collection_id, created_at desc)`,
     `create index idx_seed_collection_items_content_item on seed_collection_items(content_item_id)`,
   ],
-  // v2: topics that fetch, background jobs, stable feed sessions, reader state,
-  // image attribution, pageviews, invites and login protection.
+  // v2: decks that fetch, background jobs, stable feed sessions, reader state,
+  // image attribution, quality grades, pageviews, invites and account protection.
   [
     `alter table content_items add column image_file text not null default ''`,
     `alter table content_items add column image_width integer`,
@@ -138,8 +138,12 @@ const migrations: string[][] = [
     `alter table content_items add column details_checked_at text`,
     `alter table content_items add column monthly_views integer`,
     `alter table content_items add column views_checked_at text`,
-    `alter table content_items add column popularity_percentile real`,
-    `alter table user_profiles add column surprise real not null default 0.15 check (surprise between 0 and 1)`,
+    // Wikipedia's own rating (FA, GA, B … Stub) and article length in bytes.
+    `alter table content_items add column grade text not null default ''`,
+    `alter table content_items add column body_bytes integer`,
+    // Why a stored article may not enter feeds, e.g. 'stub'. Empty means it may.
+    `alter table content_items add column skip_reason text not null default ''`,
+    `alter table user_profiles add column wild_rate real not null default 0.2 check (wild_rate between 0 and 1)`,
 
     `
     create table topics (
@@ -154,6 +158,7 @@ const migrations: string[][] = [
       exhausted_at text,
       target_count integer not null default 0,
       article_total integer,
+      skipped text not null default '{}' check (json_valid(skipped)),
       created_at text not null default ${NOW}
     ) strict
     `,
@@ -161,7 +166,8 @@ const migrations: string[][] = [
     create table user_topics (
       user_id text not null references users(id) on delete cascade,
       topic_id text not null references topics(id) on delete cascade,
-      learned real not null default 0,
+      label text,
+      weight real not null default 1 check (weight between 0.25 and 3),
       created_at text not null default ${NOW},
       primary key (user_id, topic_id)
     ) strict
@@ -187,8 +193,11 @@ const migrations: string[][] = [
       dismissed_at text,
       dismiss_reason text not null default '',
       visible_ms integer not null default 0,
-      -- The preference signal already added to this reader's weights.
-      applied_signal real not null default 0,
+      -- Active time in the in-app reader; read_at is set once it reaches 30 seconds.
+      read_ms integer not null default 0,
+      read_at text,
+      last_read_at text,
+      resurfaced_at text,
       primary key (user_id, content_item_id)
     ) strict
     `,
@@ -209,6 +218,7 @@ const migrations: string[][] = [
       position integer not null,
       content_item_id text not null references content_items(id) on delete cascade,
       score real not null,
+      deck_id text,
       why text not null check (json_valid(why)),
       created_at text not null default ${NOW},
       primary key (session_id, position),
@@ -216,6 +226,50 @@ const migrations: string[][] = [
     ) strict
     `,
     `create index idx_feed_session_items_content on feed_session_items(content_item_id)`,
+    `
+    create table feed_session_moments (
+      session_id text not null references feed_sessions(id) on delete cascade,
+      position integer not null,
+      kind text not null check (kind in ('recap', 'resurface')),
+      content_item_id text references content_items(id) on delete cascade,
+      payload text not null check (json_valid(payload)),
+      primary key (session_id, position)
+    ) strict
+    `,
+    `
+    create table feed_queue (
+      user_id text not null references users(id) on delete cascade,
+      content_item_id text not null references content_items(id) on delete cascade,
+      created_at text not null default ${NOW},
+      primary key (user_id, content_item_id)
+    ) strict
+    `,
+    // One row per opening of the reader, so repeated reports never add up twice.
+    `
+    create table reading_sessions (
+      user_id text not null references users(id) on delete cascade,
+      content_item_id text not null references content_items(id) on delete cascade,
+      id text not null,
+      active_ms integer not null,
+      started_at text not null default ${NOW},
+      primary key (user_id, content_item_id, id)
+    ) strict
+    `,
+    // A muted deck or category. article_id is the dismissal that caused it.
+    `
+    create table mutes (
+      id text primary key,
+      user_id text not null references users(id) on delete cascade,
+      topic_id text references topics(id) on delete cascade,
+      category text,
+      article_id text references content_items(id) on delete set null,
+      created_at text not null default ${NOW},
+      until text not null,
+      check ((topic_id is null) <> (category is null)),
+      unique (user_id, topic_id),
+      unique (user_id, category)
+    ) strict
+    `,
     `
     create table jobs (
       id text primary key,
@@ -268,6 +322,14 @@ const migrations: string[][] = [
     `,
     `create index idx_trusted_devices_user on trusted_devices(user_id, created_at desc)`,
     `
+    create table password_resets (
+      token_hash text primary key,
+      user_id text not null references users(id) on delete cascade,
+      created_at text not null default ${NOW},
+      expires_at text not null
+    ) strict
+    `,
+    `
     create table rate_limits (
       key text primary key,
       window_ends_at integer not null,
@@ -317,16 +379,14 @@ const migrations: string[][] = [
     join topics on topics.key = 'search:' || lower(trim(entry.value))
     where entry.type = 'text'
     `,
-    // Serving used to count as seen. Only a click or like proves the reader saw
-    // it. Their weights already include these signals, hence applied_signal.
+    // Serving used to count as seen. Only a click or like proves the reader saw it.
     `
     insert into user_article_states (
-      user_id, content_item_id, first_viewed_at, last_viewed_at, opened_at, liked_at, applied_signal
+      user_id, content_item_id, first_viewed_at, last_viewed_at, opened_at, liked_at
     )
     select user_id, content_item_id, min(created_at), max(created_at),
       case when max(clicked) = 1 then min(created_at) end,
-      case when max(liked) = 1 then min(created_at) end,
-      max(clicked) * 0.75 + max(liked) * 1.5
+      case when max(liked) = 1 then min(created_at) end
     from recommendation_impressions
     group by user_id, content_item_id
     having max(clicked) = 1 or max(liked) = 1

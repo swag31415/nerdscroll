@@ -21,6 +21,10 @@ export function verifyDatabase(path: string) {
   }
 }
 
+export function isBackupName(name: string) {
+  return NAME.test(name);
+}
+
 export function backupName(date: Date) {
   return `nerdscroll-${date.toISOString().slice(0, 10)}.sqlite`;
 }

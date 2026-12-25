@@ -27,8 +27,8 @@ async function renderUserAnalytics() {
 
   byId('recent-recommendations').replaceChildren(...analytics.recentRecommendations.map((entry) => row(
     entry.title,
-    entry.explanation.matchedTopics?.length ? `Matched ${entry.explanation.matchedTopics.join(', ')}` : entry.explanation.pick || '',
-    String(Math.round(entry.final_score * 100)),
+    entry.explanation.deck || entry.explanation.kind || '',
+    `${entry.final_score} points`,
     entry.clicked ? 'clicked' : 'viewed',
     entry.liked ? 'liked' : '',
   )));

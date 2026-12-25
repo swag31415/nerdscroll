@@ -1,5 +1,6 @@
 import { env } from '../config';
 import { logger } from '../utils/logger';
+import { isMaintenanceCategory } from './categories';
 
 export const BATCH_SIZE = 20; // prop=extracts returns at most 20 intros per request.
 const MAX_CONTINUES = 20;
@@ -28,6 +29,7 @@ const sent: number[] = [];
 let active = 0;
 let pausedUntil = 0;
 let consecutiveLimits = 0;
+let lastLimitedAt = 0;
 
 async function acquire(interactive: boolean) {
   const limit = env.wikimediaRequestsPerMinute;
@@ -60,6 +62,7 @@ function retryAfterMs(response: Response) {
 function pause(response: Response) {
   const backoff = 5_000 * 2 ** Math.min(consecutiveLimits, 8);
   consecutiveLimits += 1;
+  lastLimitedAt = Date.now();
   const wait = Math.min(Math.max(retryAfterMs(response), backoff), 15 * 60_000);
   pausedUntil = Math.max(pausedUntil, Date.now() + wait);
   logger.warn('Wikimedia rate limit; pausing requests', { seconds: Math.round(wait / 1000) });
@@ -74,6 +77,17 @@ export function resetUpstreamPause() {
 
 export function upstreamState() {
   return { paused: Date.now() < pausedUntil, requestsLastMinute: sent.filter((at) => at > Date.now() - 60_000).length };
+}
+
+/** More detail than the public health check shows. */
+export function upstreamDetails() {
+  return {
+    ...upstreamState(),
+    requestsPerMinute: env.wikimediaRequestsPerMinute,
+    contactConfigured: env.wikimediaContact !== '',
+    pausedUntil: Date.now() < pausedUntil ? new Date(pausedUntil).toISOString() : null,
+    lastLimitedAt: lastLimitedAt ? new Date(lastLimitedAt).toISOString() : null,
+  };
 }
 
 export function userAgent(contact = env.wikimediaContact) {
@@ -110,15 +124,16 @@ async function query(params: Params, interactive = false): Promise<any> {
 }
 
 /** Follows `continue` to the end and merges the partial pages it returns. */
-async function queryPages(params: Params, key: 'pageid' | 'title'): Promise<any[]> {
+async function queryPages(params: Params, key: 'pageid' | 'title', interactive = false): Promise<any[]> {
   const pages = new Map<string | number, any>();
   let next: Params = {};
   for (let round = 0; round < MAX_CONTINUES; round += 1) {
-    const data = await query({ ...params, ...next });
+    const data = await query({ ...params, ...next }, interactive);
     for (const page of data.query?.pages || []) {
       const known = pages.get(page[key]) || {};
       const categories = [...(known.categories || []), ...(page.categories || [])];
-      pages.set(page[key], { ...known, ...page, categories });
+      const pageassessments = { ...known.pageassessments, ...page.pageassessments };
+      pages.set(page[key], { ...known, ...page, categories, pageassessments });
     }
     if (!data.continue) return [...pages.values()];
     next = data.continue;
@@ -173,10 +188,6 @@ function isLowSignalTitle(title: string) {
   return /\(disambiguation\)$/.test(title) || /^(List|Lists|Index|Outline|Timeline|Glossary) of /.test(title);
 }
 
-function isMaintenanceCategory(name: string) {
-  return /\b(stubs|templates|redirects|navigational boxes|user pages)\b/i.test(name) || /^(Wikipedia|WikiProject|Portal|Articles|Pages|CS1)\b/.test(name);
-}
-
 // --- Articles ----------------------------------------------------------------
 
 export interface ArticleDetails {
@@ -189,16 +200,32 @@ export interface ArticleDetails {
   thumbnailHeight: number | null;
   imageFile: string;
   categories: string[];
+  grade: string;
+  bodyBytes: number;
   missing: boolean;
   disambiguation: boolean;
 }
 
-export async function fetchArticles(ids: string[]): Promise<ArticleDetails[]> {
+const GRADES = ['FA', 'FL', 'GA', 'A', 'B', 'C', 'Start', 'Stub', 'List'];
+
+/**
+ * Projects rate an article separately. Featured and Good status is site-wide, so
+ * one mention is enough; otherwise the most common rating wins.
+ */
+export function gradeOf(assessments: Record<string, { class?: string }> = {}) {
+  const ratings = Object.values(assessments).map((entry) => entry.class || '').filter((name) => GRADES.includes(name));
+  const status = ['FA', 'FL', 'GA'].find((name) => ratings.includes(name));
+  if (status) return status;
+  const count = (name: string) => ratings.filter((rating) => rating === name).length;
+  return GRADES.filter((name) => ratings.includes(name)).sort((a, b) => count(b) - count(a))[0] || '';
+}
+
+export async function fetchArticles(ids: string[], interactive = false): Promise<ArticleDetails[]> {
   const articles: ArticleDetails[] = [];
   for (let start = 0; start < ids.length; start += BATCH_SIZE) {
     const pages = await queryPages({
       pageids: ids.slice(start, start + BATCH_SIZE).join('|'),
-      prop: 'extracts|pageimages|categories|info|pageprops',
+      prop: 'extracts|pageimages|categories|info|pageprops|pageassessments',
       exintro: 1,
       explaintext: 1,
       exlimit: 'max',
@@ -209,7 +236,8 @@ export async function fetchArticles(ids: string[]): Promise<ArticleDetails[]> {
       clshow: '!hidden',
       inprop: 'url',
       ppprop: 'disambiguation',
-    }, 'pageid');
+      palimit: 'max',
+    }, 'pageid', interactive);
     for (const page of pages) {
       const title = String(page.title || '');
       articles.push({
@@ -224,6 +252,8 @@ export async function fetchArticles(ids: string[]): Promise<ArticleDetails[]> {
         categories: page.categories
           .map((category: { title: string }) => category.title.replace(/^Category:/, ''))
           .filter((name: string) => name.length <= 100),
+        grade: gradeOf(page.pageassessments),
+        bodyBytes: Number(page.length || 0),
         missing: Boolean(page.missing) || page.ns !== 0,
         disambiguation: page.pageprops?.disambiguation !== undefined || isLowSignalTitle(title),
       });
@@ -241,7 +271,7 @@ export interface ImageLicence {
 }
 
 /** Keyed by file name with spaces and no "File:" prefix. */
-export async function fetchImageLicences(files: string[]) {
+export async function fetchImageLicences(files: string[], interactive = false) {
   const licences = new Map<string, ImageLicence>();
   const unique = [...new Set(files.filter((file) => file && !file.includes('|')))];
   for (let start = 0; start < unique.length; start += BATCH_SIZE) {
@@ -249,12 +279,13 @@ export async function fetchImageLicences(files: string[]) {
       titles: unique.slice(start, start + BATCH_SIZE).map((file) => `File:${file}`).join('|'),
       prop: 'imageinfo',
       iiprop: 'extmetadata|url',
-      iiextmetadatafilter: 'LicenseShortName|LicenseUrl|Artist|Credit',
-    }, 'title');
+      iiextmetadatafilter: 'LicenseShortName|LicenseUrl|Artist|Credit|NonFree',
+    }, 'title', interactive);
     for (const page of pages) {
       const info = page.imageinfo?.[0];
       const text = (name: string) => htmlToText(String(info?.extmetadata?.[name]?.value || ''));
-      if (!info || !text('LicenseShortName')) continue;
+      // Fair-use files are allowed on Wikipedia itself, not here.
+      if (!info || !text('LicenseShortName') || text('NonFree') === 'true') continue;
       licences.set(page.title.replace(/^File:/, ''), {
         license: text('LicenseShortName'),
         licenseUrl: httpUrl(info.extmetadata.LicenseUrl?.value),
@@ -280,6 +311,12 @@ export async function fetchMonthlyViews(ids: string[]) {
     }
   }
   return views;
+}
+
+/** Uniformly random articles, for measuring how popular a typical one is. */
+export async function fetchRandomIds() {
+  const data = await query({ list: 'random', rnnamespace: 0, rnlimit: BATCH_SIZE });
+  return (data.query?.random || []).map((page: { id: number }) => String(page.id)) as string[];
 }
 
 // --- Sources: the ordered article streams behind topics ------------------------
@@ -409,4 +446,13 @@ export async function categoryExists(name: string) {
   const data = await query({ titles: `Category:${name.replace(/\|/g, ' ')}`, prop: 'categoryinfo' }, true);
   const info = data.query?.pages?.[0]?.categoryinfo;
   return Boolean(info && info.size > 0);
+}
+
+/** The rendered HTML of an article. It is untrusted: pass it through services/readerHtml. */
+export async function fetchArticleHtml(id: string) {
+  const data = await query({
+    action: 'parse', pageid: id, prop: 'text|revid|displaytitle', disableeditsection: 1, disabletoc: 1, disablelimitreport: 1,
+  }, true);
+  if (typeof data.parse?.text !== 'string') throw new UpstreamError('rejected', 'Wikipedia returned no article text');
+  return { html: data.parse.text as string, revisionId: Number(data.parse.revid) || null };
 }

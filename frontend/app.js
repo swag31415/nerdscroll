@@ -13,10 +13,8 @@ class NerdScrollApp {
     this.hasMore = true;
     this.loading = false;
     this.feedVersion = 0;
-    const report = (id, type, visibleMs) => API.sendEvent(id, type, visibleMs).catch(() => {});
     this.tracker = new VisibilityTracker({
-      onViewed: (id, visibleMs) => report(id, 'viewed', visibleMs),
-      onDwell: (id, visibleMs) => report(id, 'dwell', visibleMs),
+      onViewed: (id, visibleMs) => { API.sendEvent(id, 'viewed', visibleMs).catch(() => {}); },
     });
     this.init();
   }
@@ -35,6 +33,17 @@ class NerdScrollApp {
     document.getElementById('login-form').addEventListener('submit', async (event) => {
       event.preventDefault();
       await this.handleAuth('login');
+    });
+
+    document.getElementById('reset-form').addEventListener('submit', async (event) => {
+      event.preventDefault();
+      this.hideError('auth-error');
+      try {
+        await API.resetPassword(this.resetToken(), document.getElementById('reset-password').value);
+        window.location.replace('/');
+      } catch (error) {
+        this.showError('auth-error', error.message);
+      }
     });
 
     document.getElementById('add-topic-btn').addEventListener('click', () => this.addTopic());
@@ -82,7 +91,19 @@ class NerdScrollApp {
     });
   }
 
+  /** A reset link looks like /#reset=TOKEN. */
+  resetToken() {
+    return /^#reset=([\w-]+)$/.exec(window.location.hash)?.[1];
+  }
+
   async route() {
+    if (this.resetToken()) {
+      this.showScreen('auth-screen');
+      document.getElementById('reset-form').classList.remove('hidden');
+      document.getElementById('register-form').classList.add('hidden');
+      document.getElementById('login-form').classList.add('hidden');
+      return;
+    }
     try {
       const me = await API.me();
       if (!me.authenticated) {
@@ -243,21 +264,24 @@ class NerdScrollApp {
         el('a', { href: item.image.licenseUrl, rel: 'noopener', target: '_blank' }, item.image.license), ' · ',
         el('a', { href: item.image.sourceUrl, rel: 'noopener', target: '_blank' }, 'source'))) : null;
 
-    const reason = why.topics.length > 0
-      ? `Matches ${why.topics.map((topic) => topic.label).join(', ')}`
-      : why.surprise ? 'A surprise from outside your topics' : 'From the shared library';
+    const from = why.deal.deck?.label;
+    const reason = {
+      deck: `From your ${from} deck, ${why.deal.sharePercent}% of your feed`,
+      wild: `A wild card from ${from}`,
+      queued: 'You added it',
+      library: 'From the shared library',
+    }[why.deal.kind];
     const card = el('article', { class: 'card article-card', 'data-article-id': item.id },
       el('div', { class: 'article-head' },
         el('div', {}, el('h3', {}, item.title)),
-        el('span', { class: 'score-pill' }, `${Math.round(why.score * 100)} score`)),
+        el('span', { class: 'score-pill' }, `${why.score} points`)),
       image,
       el('p', { class: 'lede' }, item.summary),
       el('details', { class: 'why muted' },
         el('summary', {}, `Why this? ${reason}`),
-        el('ul', {}, why.components.map((part) => (
-          el('li', {}, `${part.name}: ${part.value} × ${part.weight} = ${part.contribution}`)))),
-        why.popularity.percentile === null ? null
-          : el('p', {}, `Read more than ${Math.round(why.popularity.percentile)}% of this library`)),
+        el('ul', {}, why.terms.map((term) => el('li', {}, `${term.label}: ${term.value > 0 ? '+' : ''}${term.value}`))),
+        item.popularity.percentile === null ? null
+          : el('p', {}, `Read more than ${item.popularity.percentile}% of Wikipedia articles`)),
       el('div', { class: 'tag-row' },
         item.collections.map((name) => el('span', { class: 'mini-chip mini-chip-alt' }, name))),
       el('div', { class: 'button-row' },

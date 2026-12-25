@@ -17,6 +17,7 @@ function daysAgo(days: number) {
 export function cleanUp() {
   db.query('delete from sessions where expires_at < ?').run(toIsoTimestamp(new Date()));
   db.query('delete from feed_sessions where last_used_at < ?').run(daysAgo(7));
+  db.query('delete from password_resets where expires_at < ?').run(toIsoTimestamp(new Date()));
   db.query('delete from rate_limits where window_ends_at < ?').run(Date.now());
   db.query(`delete from jobs where status = 'done' and updated_at < ?`).run(daysAgo(7));
   db.query(`delete from jobs where status = 'failed' and updated_at < ?`).run(daysAgo(30));

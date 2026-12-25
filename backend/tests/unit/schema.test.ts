@@ -37,7 +37,7 @@ describe('applySchema', () => {
 
     applySchema(database);
     expect(database.query(`select name from sqlite_master where type = 'table' order by name`).all()).toEqual(tables);
-    expect(tables).toHaveLength(20);
+    expect(tables).toHaveLength(25);
   });
 
   test('defaults timestamps to ISO-8601 UTC with microseconds', () => {
@@ -99,8 +99,8 @@ describe('migrating a v1 database', () => {
 
     expect(database.query('select id, email, password_hash, role from users').all())
       .toEqual([{ id: 'u1', email: 'admin@example.com', password_hash: 'kept-hash', role: 'admin' }]);
-    expect(database.query('select user_id, surprise, onboarding_topics from user_profiles').all())
-      .toEqual([{ user_id: 'u1', surprise: 0.15, onboarding_topics: '[]' }]);
+    expect(database.query('select user_id, wild_rate, onboarding_topics from user_profiles').all())
+      .toEqual([{ user_id: 'u1', wild_rate: 0.2, onboarding_topics: '[]' }]);
     expect(count(database, 'sessions')).toBe(1);
     // The snapshot is the untouched v1 file, readable by the previous release.
     expect(verifyDatabase(snapshot)).toEqual({ version: 1, users: 1 });
@@ -142,8 +142,8 @@ describe('migrating a v1 database', () => {
     expect(value(database, `select topic_weights from user_profiles where user_id = 'u1'`)).toBe('{"law":2.25}');
     expect(count(database, 'user_profiles')).toBe(2);
     // Served-only cards are unread again; clicked and liked ones stay seen.
-    expect(database.query('select content_item_id, applied_signal from user_article_states').all())
-      .toEqual([{ content_item_id: 'c1', applied_signal: 2.25 }]);
+    expect(database.query('select content_item_id, opened_at is not null as opened, liked_at is not null as liked, read_at from user_article_states').all())
+      .toEqual([{ content_item_id: 'c1', opened: 1, liked: 1, read_at: null }]);
     expect(count(database, 'recommendation_impressions')).toBe(3);
     expect(database.query('pragma foreign_key_check').all()).toEqual([]);
   });

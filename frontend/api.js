@@ -36,6 +36,9 @@ export const API = {
       body: JSON.stringify({ email, password }),
     });
   },
+  resetPassword(token, newPassword) {
+    return request('/auth/reset', { method: 'POST', body: JSON.stringify({ token, newPassword }) });
+  },
   logout() {
     return request('/auth/logout', { method: 'POST' });
   },

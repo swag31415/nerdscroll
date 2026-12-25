@@ -1,15 +1,21 @@
 import { Hono } from 'hono';
 import { env } from '../config';
 import { requireAuth } from '../middleware/auth';
-import { accessibleArticles, applyAction, type ArticleAction } from '../services/articles';
-import { getFeed } from '../services/feed';
-import { fillingStatus } from '../services/topics';
+import { accessibleArticles, applyAction, TEXT_LICENSE, type ArticleAction } from '../services/articles';
+import { fillingStatus } from '../services/decks';
+import { getFeed, listQueue, offlineCards } from '../services/feed';
 import { countParam, invalid, numberField, readJson, stringField, type JsonObject } from '../utils/http';
 
 const DAY_MS = 86_400_000;
 const feed = new Hono();
 
 feed.get('/', (c) => c.json(getFeed(requireAuth(c).id, countParam(c, env.feedDefaultCount), c.req.query('cursor'))));
+
+feed.get('/queue', (c) => c.json({ items: listQueue(requireAuth(c).id) }));
+
+feed.get('/offline', (c) => c.json({
+  textLicense: TEXT_LICENSE, cards: offlineCards(requireAuth(c).id, countParam(c, 50, 50)),
+}));
 
 feed.get('/status', (c) => c.json(fillingStatus(requireAuth(c).id)));
 
@@ -21,8 +27,12 @@ function parseEvent(input: unknown): { articleId: string; action: ArticleAction 
     case 'opened': return { articleId, action: { type: 'opened' } };
     // A view means at least half the card was on screen for a second or more.
     case 'viewed': return { articleId, action: { type: 'viewed', visibleMs: Math.floor(numberField(event, 'visibleMs', 1000, DAY_MS)) } };
-    case 'dwell': return { articleId, action: { type: 'dwell', visibleMs: Math.floor(numberField(event, 'visibleMs', 0, DAY_MS)) } };
-    default: throw invalid('type must be viewed, dwell or opened');
+    // Active time in the in-app reader so far. readId is new for each opening.
+    case 'read': return {
+      articleId,
+      action: { type: 'read', readId: stringField(event, 'readId', { min: 8, max: 64 }), activeMs: Math.floor(numberField(event, 'activeMs', 0, DAY_MS)) },
+    };
+    default: throw invalid('type must be viewed, opened or read');
   }
 }
 

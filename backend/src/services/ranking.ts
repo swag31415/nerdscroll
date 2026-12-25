@@ -1,108 +1,101 @@
-import type { WeightMap } from '../types';
+import type { Taste } from './taste';
 
 /**
- * The ranking formula. `why` on each card is this function's own output, so
- * explanations cannot drift from the real inputs.
+ * The score is a plain sum of whole-number terms. `why` on each card is this
+ * function's own output, so an explanation cannot drift from the real reason.
  */
-export interface MatchedTopic {
+export interface MatchedDeck {
   id: string;
+  key: string;
   label: string;
   weight: number;
-  /** "source": fetched for this topic. "category": its Wikipedia category has the same name. */
+  /** "source": fetched for this deck. "category": its Wikipedia category has the same name. */
   match: 'source' | 'category';
 }
 
 export interface Candidate {
   id: string;
-  topics: MatchedTopic[];
+  decks: MatchedDeck[];
   categories: string[];
-  keywords: string[];
-  quality: number;
-  popularityPercentile: number | null;
-  monthlyViews: number | null;
+  grade: string;
   addedAt: string;
 }
 
-export interface Component {
-  name: 'topic' | 'interests' | 'keywords' | 'quality' | 'freshness' | 'popularity' | 'obscurity' | 'variety' | 'repetition';
+export interface Term {
+  key: 'deck' | 'interest' | 'quality' | 'freshness' | 'passed';
+  label: string;
   value: number;
-  weight: number;
-  contribution: number;
+  evidence: Record<string, unknown>;
 }
 
-/** topic: matches a chosen topic. surprise: chosen by the surprise setting. library: nothing chosen was available. */
-export type PickKind = 'topic' | 'surprise' | 'library';
+const DECK_POINTS = 30;
+const INTEREST_POINTS = 25;
+const PASSED_POINTS = 5;
+const PASSED_LIMIT = 4;
+const GRADE_POINTS: Record<string, [points: number, label: string]> = {
+  FA: [12, 'Wikipedia Featured Article'], FL: [12, 'Wikipedia Featured List'], GA: [8, 'Wikipedia Good Article'],
+};
+const FRESH_POINTS = 5;
+const FRESH_DAYS = 7;
 
-export interface Why {
-  pick: PickKind;
-  surprise: boolean;
-  surpriseSetting: number;
-  score: number;
-  topics: MatchedTopic[];
-  interests: Array<{ label: string; weight: number }>;
-  popularity: { percentile: number | null; monthlyViews: number | null };
-  freshness: { value: number; addedAt: string };
-  components: Component[];
+export function rank(candidate: Candidate, taste: Taste, now: number): { score: number; terms: Term[] } {
+  const terms: Term[] = candidate.decks.map(({ id, key, label, weight, match }) => ({
+    key: 'deck', label: `From your ${label} deck`, value: Math.round(DECK_POINTS * weight), evidence: { deckId: id, deckKey: key, weight, match },
+  }));
+
+  const shared = candidate.categories
+    .flatMap((name) => taste.liked.get(name.toLowerCase()) ?? [])
+    .sort((a, b) => b.strength - a.strength);
+  if (shared.length > 0) {
+    // tanh flattens the total, so a long history cannot drown out everything else.
+    const strength = shared.reduce((sum, interest) => sum + interest.strength, 0);
+    const signals = new Map(shared.flatMap((interest) => interest.signals).map((signal) => [`${signal.type}:${signal.articleId}`, signal]));
+    terms.push({
+      key: 'interest',
+      label: `Learned interest: ${shared[0].label}`,
+      value: Math.round(INTEREST_POINTS * Math.tanh(strength / 8)),
+      evidence: {
+        categories: shared.slice(0, 3).map((interest) => interest.label),
+        signalCount: signals.size,
+        signals: [...signals.values()].sort((a, b) => b.points - a.points || b.at.localeCompare(a.at)).slice(0, 3),
+      },
+    });
+  }
+
+  if (GRADE_POINTS[candidate.grade]) {
+    const [value, label] = GRADE_POINTS[candidate.grade];
+    terms.push({ key: 'quality', label, value, evidence: { grade: candidate.grade } });
+  }
+
+  // Candidates are always unseen, so only the date needs checking.
+  if (now - Date.parse(candidate.addedAt) < FRESH_DAYS * 86_400_000) {
+    terms.push({ key: 'freshness', label: 'New this week', value: FRESH_POINTS, evidence: { addedAt: candidate.addedAt } });
+  }
+
+  const passed = new Map<string, string>();
+  const passedCategories: string[] = [];
+  for (const name of candidate.categories) {
+    const entry = taste.passed.get(name.toLowerCase());
+    if (!entry) continue;
+    passedCategories.push(entry.label);
+    for (const article of entry.articles) passed.set(article.articleId, article.title);
+  }
+  if (passed.size > 0) {
+    terms.push({
+      key: 'passed',
+      label: `Passed on ${passed.size} similar card${passed.size === 1 ? '' : 's'}`,
+      value: -PASSED_POINTS * Math.min(passed.size, PASSED_LIMIT),
+      evidence: {
+        categories: passedCategories.slice(0, 3),
+        count: passed.size,
+        articles: [...passed].slice(0, 3).map(([articleId, title]) => ({ articleId, title })),
+      },
+    });
+  }
+  return { score: terms.reduce((sum, term) => sum + term.value, 0), terms };
 }
-
-const TOPIC_WEIGHTS = { topic: 0.45, interests: 0.2, keywords: 0.1, quality: 0.1, freshness: 0.1, popularity: 0.05, repetition: -0.25 };
-const DISCOVERY_WEIGHTS = { obscurity: 0.4, variety: 0.2, quality: 0.2, interests: 0.1, freshness: 0.1 };
-const FRESHNESS_HALF_LIFE_DAYS = 14;
 
 /** Deterministic 0..1 value, so one feed session always makes the same draws. */
 export function draw(seed: string) {
   return Number(Bun.hash.wyhash(seed) >> 11n) / 2 ** 53;
-}
-
-const round = (value: number) => Math.round(value * 10_000) / 10_000;
-
-function weigh(values: Partial<Record<Component['name'], number>>, weights: Partial<Record<Component['name'], number>>) {
-  const components = Object.entries(weights).map(([name, weight]) => {
-    const value = round(values[name as Component['name']] ?? 0);
-    return { name: name as Component['name'], value, weight, contribution: round(value * weight) };
-  });
-  return { components, score: round(components.reduce((sum, component) => sum + component.contribution, 0)) };
-}
-
-export interface Reader {
-  categoryWeights: WeightMap;
-  keywordWeights: WeightMap;
-  surprise: number;
-  maxTopicWeight: number;
-}
-
-export function rank(candidate: Candidate, reader: Reader, context: { pick: PickKind; recentTopicIds: string[]; seed: string; now: number }): Why {
-  const interests = candidate.categories
-    .filter((name) => reader.categoryWeights[name])
-    .map((label) => ({ label, weight: round(reader.categoryWeights[label]) }))
-    .sort((a, b) => Math.abs(b.weight) - Math.abs(a.weight));
-  // tanh keeps many small signals from drowning out the topics a reader chose.
-  const interestValue = Math.tanh(interests.reduce((sum, interest) => sum + interest.weight, 0) / 4);
-  const ageDays = Math.max(0, context.now - Date.parse(candidate.addedAt)) / 86_400_000;
-  const freshness = 0.5 ** (ageDays / FRESHNESS_HALF_LIFE_DAYS);
-  // Unknown popularity is neutral, neither rewarded nor punished.
-  const popularity = candidate.popularityPercentile === null ? 0.5 : candidate.popularityPercentile / 100;
-  const shared = { interests: interestValue, quality: candidate.quality, freshness };
-
-  const { components, score } = context.pick === 'topic'
-    ? weigh({
-      ...shared,
-      topic: (candidate.topics[0]?.weight || 0) / Math.max(reader.maxTopicWeight, 0.01),
-      keywords: Math.tanh(candidate.keywords.reduce((sum, keyword) => sum + (reader.keywordWeights[keyword] || 0), 0) / 4),
-      popularity,
-      repetition: context.recentTopicIds.filter((id) => id === candidate.topics[0]?.id).length / Math.max(context.recentTopicIds.length, 1),
-    }, TOPIC_WEIGHTS)
-    : weigh({ ...shared, obscurity: 1 - popularity, variety: draw(`${context.seed}:${candidate.id}`) }, DISCOVERY_WEIGHTS);
-
-  return {
-    pick: context.pick,
-    surprise: context.pick === 'surprise',
-    surpriseSetting: reader.surprise,
-    score,
-    topics: candidate.topics,
-    interests: interests.slice(0, 5),
-    popularity: { percentile: candidate.popularityPercentile, monthlyViews: candidate.monthlyViews },
-    freshness: { value: round(freshness), addedAt: candidate.addedAt },
-    components,
-  };
 }

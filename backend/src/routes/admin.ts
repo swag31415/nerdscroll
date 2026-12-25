@@ -63,7 +63,7 @@ admin.get('/invites', (c) => c.json({ invites: listInvites() }));
 
 admin.post('/invites', async (c) => {
   const body = await readJson(c);
-  const days = body.expiresInDays === undefined ? 7 : numberField(body, 'expiresInDays', 1, 30);
+  const days = body.expiresInDays === undefined ? 14 : numberField(body, 'expiresInDays', 1, 30);
   if (!Number.isInteger(days)) throw invalid('expiresInDays must be a whole number');
   return c.json({ invite: createInvite(requireAdmin(c).id, days, stringField(body, 'note', { max: 200, optional: true })) }, 201);
 });
