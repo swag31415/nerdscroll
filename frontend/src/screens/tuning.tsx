@@ -13,10 +13,13 @@ export function Tuning() {
   const [resetting, setResetting] = useState(false);
   const reset = useAction();
   const saveTimer = useRef(0);
+  const touched = useRef(false);
 
   const load = () => {
     setError(null);
-    loadDecks().then(({ wildRate }) => setRate(wildRate), setError);
+    touched.current = false;
+    // A slow answer must not move a slider the reader has already moved.
+    loadDecks().then(({ wildRate }) => { if (!touched.current) setRate(wildRate); }, setError);
   };
   useEffect(() => {
     load();
@@ -26,6 +29,7 @@ export function Tuning() {
   }, []);
 
   const slide = (value: number) => {
+    touched.current = true;
     setRate(value);
     clearTimeout(saveTimer.current);
     saveTimer.current = window.setTimeout(async () => {

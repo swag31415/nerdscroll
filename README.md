@@ -6,7 +6,7 @@ why it is there.
 - **Backend**: Bun and Hono, with SQLite (`bun:sqlite`) as the system of record
 - **Background work**: a durable job queue in the same SQLite file, run inside the server process
 - **Cache**: Redis, for topic search only. The app runs without it
-- **Frontend**: static vanilla JS, served by the backend
+- **Frontend**: Preact and TypeScript, bundled by Bun into static files that the backend serves. It installs to a phone's Home Screen
 - **Source**: the Wikipedia Action API
 
 Originally derived from [Xikipedia](https://github.com/rebane2001/xikipedia) by rebane2001.
@@ -17,7 +17,11 @@ kept for history.
 ## Local development
 
 ```bash
-cd backend
+cd frontend
+bun install
+bun run build                            # writes frontend/dist; `bun run dev` rebuilds on every change
+
+cd ../backend
 bun install
 export SQLITE_PATH=/tmp/nerdscroll-dev.sqlite ADMIN_EMAILS=admin@example.com REGISTRATION_MODE=open
 bun run create-admin admin@example.com   # reads the password from stdin
@@ -98,6 +102,17 @@ docker compose exec backend bun run reset-link admin@example.com
 A reset link lets whoever holds it into the account, so admins can take over any account. Readers can change their password, export
 their data and delete their account through the API.
 
+## Frontend
+
+`frontend/src` holds the app: `screens/` has one file per screen, `api.ts` the client for [docs/api.md](docs/api.md), and `words.ts` every
+sentence built from data. `frontend/public` is copied as it is. Scripts and styles get hashed names, so browsers may keep them forever.
+
+- **Icon**: `frontend/scripts/make-icons.sh icon.png [mascot-cutout.png]` rebuilds every icon, and the mascot picture used in the app,
+  from one square PNG. It needs `ffmpeg`.
+- **Fonts**: Archivo, Literata and JetBrains Mono are served from `frontend/public/fonts` with their licences (SIL Open Font License).
+- **Security policy**: scripts, styles and fonts load only from this server. Pictures may also come from Wikimedia.
+- **Offline**: a service worker keeps the app itself. The last 50 cards dealt, with their photos, stay on the device until sign-out.
+
 ## Schema migrations
 
 Migrations run at startup in one transaction. Before changing an existing database, the server writes a consistent snapshot next to
@@ -125,7 +140,7 @@ Restore checks the backup, refuses to run while the app has the database open, a
 cd backend
 bun run test        # unit and API tests: temporary database, fake Wikimedia, no Redis
 bun run typecheck
-bunx playwright install chromium && bun run test:e2e   # the core loop in a browser
+bunx playwright install chromium && bun run test:e2e   # builds the frontend, then every flow in a browser, with axe
 bun audit
 ```
 

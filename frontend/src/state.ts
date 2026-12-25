@@ -85,10 +85,13 @@ export async function toggleSave(article: Pick<Article, 'id' | 'state'>) {
     }
   };
   const on = !isSaved(article);
+  const work = set(on);
+  // Offered at once, so U works straight after S. The undo waits its turn.
+  say(on ? 'Saved to your binder' : 'Taken out of your binder', async () => { await work; await set(!on); });
   try {
-    await set(on);
-    say(on ? 'Saved to your binder' : 'Taken out of your binder', () => set(!on));
+    await work;
   } catch (error) {
+    lastUndo = null;
     complain(error);
   }
 }
