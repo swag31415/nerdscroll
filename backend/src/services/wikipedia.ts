@@ -1,7 +1,6 @@
 import PQueue from 'p-queue';
 import { logger } from '../utils/logger';
 import { redis } from '../utils/redis';
-import { shuffle } from '../utils/shuffle';
 import type { CategoryValidationResult } from '../types';
 
 export const wikipediaQueue = new PQueue({
@@ -123,7 +122,7 @@ export async function fetchCategoryArticles(
     })
     .map((m: any) => m.pageid.toString()) as string[];
 
-  return shuffle(filtered).slice(0, limit);
+  return filtered.slice(0, limit);
 }
 
 export async function fetchRandomArticles(count: number): Promise<string[]> {
