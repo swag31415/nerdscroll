@@ -1,5 +1,7 @@
 import { Hono } from 'hono';
 import { requireAdmin } from '../middleware/auth';
+import { createResetLink, listMembers } from '../services/account';
+import { getAdminStatus } from '../services/adminStatus';
 import { createCollection, listCollections, queueSeed, setCollectionPublished } from '../services/collections';
 import { createInvite, listInvites, revokeInvite } from '../services/invites';
 import { getJob, jobCounts, retryJob, listJobs, toPublicJob } from '../services/jobs';
@@ -11,6 +13,13 @@ admin.use('*', async (c, next) => {
   requireAdmin(c);
   await next();
 });
+
+admin.get('/status', (c) => c.json(getAdminStatus()));
+
+// Who has an account, never what they read.
+admin.get('/members', (c) => c.json({ members: listMembers() }));
+
+admin.post('/members/:id/reset-link', (c) => c.json({ resetLink: createResetLink(c.req.param('id')) }, 201));
 
 admin.get('/collections', (c) => c.json({ collections: listCollections() }));
 
@@ -63,7 +72,7 @@ admin.get('/invites', (c) => c.json({ invites: listInvites() }));
 
 admin.post('/invites', async (c) => {
   const body = await readJson(c);
-  const days = body.expiresInDays === undefined ? 7 : numberField(body, 'expiresInDays', 1, 30);
+  const days = body.expiresInDays === undefined ? 14 : numberField(body, 'expiresInDays', 1, 30);
   if (!Number.isInteger(days)) throw invalid('expiresInDays must be a whole number');
   return c.json({ invite: createInvite(requireAdmin(c).id, days, stringField(body, 'note', { max: 200, optional: true })) }, 201);
 });

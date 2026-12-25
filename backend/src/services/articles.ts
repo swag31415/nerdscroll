@@ -1,17 +1,23 @@
-import type { WeightMap } from '../types';
 import { db, nowIso, toJson } from '../utils/db';
-import { ApiError, decodeCursor, encodeCursor } from '../utils/http';
+import { ApiError, decodeCursor, encodeCursor, invalid } from '../utils/http';
 import { parseJsonValue } from '../utils/json';
 import { ELIGIBLE } from './ingestion';
-import type { Why } from './ranking';
-import { ensureProfile } from './topics';
+import type { Why } from './feed';
+import { muteTopicOf, removeMutesCausedBy } from './mutes';
+import { popularityPercentile } from './popularity';
+import { READ_THRESHOLD_MS } from './taste';
 import { httpUrl } from './wikipedia';
 
 const MAX_VISIBLE_MS = 600_000;
-const MAX_LEARNED_WEIGHTS = 500;
+const MAX_READ_MS = 3_600_000;
 
-export const DISMISS_REASONS = ['not_interested', 'already_know', 'low_quality', 'other'] as const;
-export type DismissReason = (typeof DISMISS_REASONS)[number];
+/**
+ * topic_now mutes the deck for a week, too_niche hides very obscure articles
+ * for a month, known and poor_article only hide the card. No reason ('') also
+ * counts against similar cards.
+ */
+export const DISMISS_REASONS = ['topic_now', 'known', 'too_niche', 'poor_article'] as const;
+export type DismissReason = (typeof DISMISS_REASONS)[number] | '';
 
 // --- What a reader may touch ---------------------------------------------------
 
@@ -49,16 +55,19 @@ export function accessibleArticles(userId: string, ids: string[]) {
 
 // --- Article payloads ------------------------------------------------------------
 
+export const TEXT_LICENSE = { name: 'CC BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0/' };
+
 export const ARTICLE_COLUMNS = `
   ci.id, ci.title, ci.canonical_url, ci.summary, ci.thumbnail, ci.image_width, ci.image_height, ci.image_license,
   ci.image_license_url, ci.image_artist, ci.image_credit, ci.image_source_url, ci.monthly_views, ci.views_checked_at,
-  ci.popularity_percentile, ci.fetched_at,
+  ci.grade, ci.fetched_at,
   coalesce((select topics from content_features cf where cf.content_item_id = ci.id), '[]') as categories,
   (select json_group_array(name) from (
     select sc.name from seed_collection_items sci join seed_collections sc on sc.id = sci.collection_id
     where sci.content_item_id = ci.id and sc.active = 1 order by sc.name
   )) as collections,
-  s.first_viewed_at, s.last_viewed_at, s.opened_at, s.liked_at, s.saved_at, s.dismissed_at`;
+  s.first_viewed_at, s.last_viewed_at, s.opened_at, s.liked_at, s.saved_at, s.dismissed_at, s.read_at,
+  coalesce(s.read_ms, 0) as read_ms`;
 
 export interface ArticleRow {
   id: string;
@@ -75,7 +84,7 @@ export interface ArticleRow {
   image_source_url: string;
   monthly_views: number | null;
   views_checked_at: string | null;
-  popularity_percentile: number | null;
+  grade: string;
   fetched_at: string;
   categories: string;
   collections: string;
@@ -85,6 +94,8 @@ export interface ArticleRow {
   liked_at: string | null;
   saved_at: string | null;
   dismissed_at: string | null;
+  read_at: string | null;
+  read_ms: number;
 }
 
 export function toArticle(row: ArticleRow) {
@@ -94,7 +105,7 @@ export function toArticle(row: ArticleRow) {
     title: row.title,
     summary: row.summary,
     url: httpUrl(row.canonical_url) || `https://en.wikipedia.org/?curid=${encodeURIComponent(row.id)}`,
-    textLicense: { name: 'CC BY-SA 4.0', url: 'https://creativecommons.org/licenses/by-sa/4.0/' },
+    textLicense: TEXT_LICENSE,
     image: imageUrl ? {
       url: imageUrl,
       width: row.image_width,
@@ -107,7 +118,8 @@ export function toArticle(row: ArticleRow) {
     } : null,
     categories: parseJsonValue<string[]>(row.categories, []).slice(0, 5),
     collections: parseJsonValue<string[]>(row.collections, []),
-    popularity: { percentile: row.popularity_percentile, monthlyViews: row.monthly_views, checkedAt: row.views_checked_at },
+    grade: row.grade || null,
+    popularity: { percentile: popularityPercentile(row.monthly_views), monthlyViews: row.monthly_views, checkedAt: row.views_checked_at },
     addedAt: row.fetched_at,
     state: {
       viewed: row.first_viewed_at !== null,
@@ -115,11 +127,13 @@ export function toArticle(row: ArticleRow) {
       liked: row.liked_at !== null,
       saved: row.saved_at !== null,
       dismissed: row.dismissed_at !== null,
+      read: row.read_at !== null,
+      readMs: row.read_ms,
     },
   };
 }
 
-// --- Reader state and learning ------------------------------------------------------
+// --- Reader state --------------------------------------------------------------------
 
 interface ArticleState {
   first_viewed_at: string | null;
@@ -130,47 +144,20 @@ interface ArticleState {
   dismissed_at: string | null;
   dismiss_reason: string;
   visible_ms: number;
-  applied_signal: number;
+  read_ms: number;
+  read_at: string | null;
+  last_read_at: string | null;
 }
 
-/**
- * How much this article says about the reader's taste. It depends only on the
- * current state, so repeating an action changes nothing and undoing it reverses it.
- */
-export function signalFor(state: ArticleState) {
-  if (state.dismissed_at) return state.dismiss_reason === 'not_interested' ? -2 : -0.5;
-  return (state.liked_at ? 1.5 : 0) + (state.saved_at ? 1 : 0) + (state.opened_at ? 0.75 : 0)
-    + 0.5 * Math.min(state.visible_ms / 60_000, 1);
-}
-
-function adjust(weights: WeightMap, names: string[], delta: number) {
-  const next = { ...weights };
-  for (const name of names) next[name] = (next[name] || 0) + delta;
-  return Object.fromEntries(
-    Object.entries(next)
-      .filter(([, weight]) => Math.abs(weight) > 0.01)
-      .sort((a, b) => Math.abs(b[1]) - Math.abs(a[1]))
-      .slice(0, MAX_LEARNED_WEIGHTS),
-  );
-}
-
-function learn(userId: string, articleId: string, delta: number) {
-  ensureProfile(userId);
-  const profile = db.query<{ topic_weights: string; keyword_weights: string }, [string]>(`
-    select topic_weights, keyword_weights from user_profiles where user_id = ?
-  `).get(userId)!;
-  const features = db.query<{ topics: string; keywords: string }, [string]>(`
-    select topics, keywords from content_features where content_item_id = ?
-  `).get(articleId);
-  db.query('update user_profiles set topic_weights = ?, keyword_weights = ?, updated_at = ? where user_id = ?').run(
-    toJson(adjust(parseJsonValue(profile.topic_weights, {}), parseJsonValue(features?.topics, []), delta)),
-    toJson(adjust(parseJsonValue(profile.keyword_weights, {}), parseJsonValue(features?.keywords, []), delta / 2)),
-    nowIso(), userId,
-  );
+/** Total active reading time. Each opening reports its own running total. */
+function recordReading(userId: string, articleId: string, readId: string, activeMs: number, now: string) {
   db.query(`
-    update user_topics set learned = learned + ?
-    where user_id = ? and topic_id in (select topic_id from topic_articles where content_item_id = ?)
-  `).run(delta, userId, articleId);
+    insert into reading_sessions (user_id, id, content_item_id, active_ms, started_at) values (?, ?, ?, ?, ?)
+    on conflict (user_id, content_item_id, id) do update set active_ms = max(active_ms, excluded.active_ms)
+  `).run(userId, readId, articleId, Math.min(activeMs, MAX_READ_MS), now);
+  return db.query<{ total: number }, [string, string]>(`
+    select coalesce(sum(active_ms), 0) as total from reading_sessions where user_id = ? and content_item_id = ?
+  `).get(userId, articleId)!.total;
 }
 
 /** The first real view, open or like of a served card becomes its impression. */
@@ -189,12 +176,13 @@ function recordImpression(userId: string, articleId: string) {
     ) values (?, ?, ?, ?, ?, ?, ?, ?, 'content-v2', ?)
   `).run(
     crypto.randomUUID(), userId, articleId, served.session_id, served.position + 1, served.score,
-    toJson({ pick: why.pick, matchedTopics: why.topics.map((topic) => topic.label) }), toJson(why.components), nowIso(),
+    toJson({ kind: why.deal.kind, deck: why.deal.deck?.label ?? null }), toJson(why.terms), nowIso(),
   );
 }
 
 export type ArticleAction =
-  | { type: 'viewed' | 'dwell'; visibleMs: number }
+  | { type: 'viewed'; visibleMs: number }
+  | { type: 'read'; readId: string; activeMs: number }
   | { type: 'opened' | 'like' | 'unlike' | 'save' | 'unsave' | 'undismiss' }
   | { type: 'dismiss'; reason: DismissReason };
 
@@ -214,8 +202,13 @@ export function applyAction(userId: string, articleId: string, action: ArticleAc
         after.last_viewed_at = now;
         after.visible_ms = Math.max(before.visible_ms, Math.min(action.visibleMs, MAX_VISIBLE_MS));
         break;
-      case 'dwell':
-        after.visible_ms = Math.max(before.visible_ms, Math.min(action.visibleMs, MAX_VISIBLE_MS));
+      case 'read':
+        after.read_ms = recordReading(userId, articleId, action.readId, action.activeMs, now);
+        if (after.read_ms > before.read_ms) after.last_read_at = now;
+        // Shorter visits are remembered but teach nothing.
+        if (after.read_ms >= READ_THRESHOLD_MS) after.read_at ??= now;
+        after.first_viewed_at ??= now;
+        after.last_viewed_at = now;
         break;
       case 'opened':
         after.opened_at ??= now;
@@ -226,6 +219,7 @@ export function applyAction(userId: string, articleId: string, action: ArticleAc
         after.liked_at ??= now;
         after.dismissed_at = null;
         after.dismiss_reason = '';
+        removeMutesCausedBy(userId, articleId);
         break;
       case 'unlike': after.liked_at = null; break;
       case 'save': after.saved_at ??= now; break;
@@ -234,32 +228,35 @@ export function applyAction(userId: string, articleId: string, action: ArticleAc
         after.dismissed_at ??= now;
         after.dismiss_reason = action.reason;
         after.liked_at = null;
+        removeMutesCausedBy(userId, articleId);
+        if (action.reason === 'topic_now') muteTopicOf(userId, articleId);
         break;
       case 'undismiss':
         after.dismissed_at = null;
         after.dismiss_reason = '';
+        removeMutesCausedBy(userId, articleId);
         break;
     }
 
-    after.applied_signal = signalFor(after);
     db.query(`
       update user_article_states set
         first_viewed_at = ?, last_viewed_at = ?, opened_at = ?, liked_at = ?, saved_at = ?, dismissed_at = ?,
-        dismiss_reason = ?, visible_ms = ?, applied_signal = ?
+        dismiss_reason = ?, visible_ms = ?, read_ms = ?, read_at = ?, last_read_at = ?
       where user_id = ? and content_item_id = ?
     `).run(
       after.first_viewed_at, after.last_viewed_at, after.opened_at, after.liked_at, after.saved_at, after.dismissed_at,
-      after.dismiss_reason, after.visible_ms, after.applied_signal, userId, articleId,
+      after.dismiss_reason, after.visible_ms, after.read_ms, after.read_at, after.last_read_at, userId, articleId,
     );
-    const delta = after.applied_signal - before.applied_signal;
-    if (Math.abs(delta) > 1e-9) learn(userId, articleId, delta);
+    if (['viewed', 'opened', 'read', 'dismiss'].includes(action.type)) {
+      db.query('delete from feed_queue where user_id = ? and content_item_id = ?').run(userId, articleId);
+    }
 
-    if (action.type === 'viewed' || action.type === 'opened' || action.type === 'like') recordImpression(userId, articleId);
+    if (after.first_viewed_at || after.liked_at) recordImpression(userId, articleId);
     db.query('update recommendation_impressions set clicked = ?, liked = ? where user_id = ? and content_item_id = ?')
       .run(after.opened_at ? 1 : 0, after.liked_at ? 1 : 0, userId, articleId);
 
     // The log keeps state changes only, so retries do not inflate it.
-    const changed = (['first_viewed_at', 'opened_at', 'liked_at', 'saved_at', 'dismissed_at'] as const)
+    const changed = (['first_viewed_at', 'opened_at', 'liked_at', 'saved_at', 'dismissed_at', 'read_at'] as const)
       .some((field) => (before[field] === null) !== (after[field] === null));
     if (changed) {
       const names: Partial<Record<ArticleAction['type'], string>> = { viewed: 'view', opened: 'click' };
@@ -267,7 +264,7 @@ export function applyAction(userId: string, articleId: string, action: ArticleAc
         insert into user_events (id, user_id, content_item_id, event_type, dwell_seconds, metadata, created_at)
         values (?, ?, ?, ?, ?, ?, ?)
       `).run(
-        crypto.randomUUID(), userId, articleId, names[action.type] || action.type, Math.floor(after.visible_ms / 1000),
+        crypto.randomUUID(), userId, articleId, names[action.type] || action.type, Math.floor((action.type === 'read' ? after.read_ms : after.visible_ms) / 1000),
         toJson(action.type === 'dismiss' ? { reason: action.reason } : {}), now,
       );
     }
@@ -277,33 +274,112 @@ export function applyAction(userId: string, articleId: string, action: ArticleAc
       liked: after.liked_at !== null,
       saved: after.saved_at !== null,
       dismissed: after.dismissed_at !== null,
+      read: after.read_at !== null,
+      readMs: after.read_ms,
     };
   })();
 }
 
-export function applyToArticle(userId: string, articleId: string, action: ArticleAction) {
+export function requireArticle(userId: string, articleId: string) {
   if (!accessibleArticles(userId, [articleId]).has(articleId)) {
     throw new ApiError(404, 'ARTICLE_NOT_FOUND', 'Article not found');
   }
+}
+
+export function getArticle(userId: string, articleId: string) {
+  requireArticle(userId, articleId);
+  return toArticle(db.query<ArticleRow, [string, string]>(`
+    select ${ARTICLE_COLUMNS} from content_items ci
+    left join user_article_states s on s.content_item_id = ci.id and s.user_id = ? where ci.id = ?
+  `).get(userId, articleId)!);
+}
+
+export function applyToArticle(userId: string, articleId: string, action: ArticleAction) {
+  requireArticle(userId, articleId);
   return applyAction(userId, articleId, action);
 }
 
-// --- Saved list and history --------------------------------------------------------------
+// --- History -------------------------------------------------------------------------
 
-export function listArticles(userId: string, list: 'saved' | 'history', count: number, cursor?: string) {
-  const column = list === 'saved' ? 'saved_at' : 'last_viewed_at';
+export function listHistory(userId: string, count: number, cursor?: string) {
   const [before, beforeId] = cursor ? decodeCursor(cursor, ['string', 'string']) as [string, string] : ['9999', ''];
   const rows = db.query<ArticleRow & { at: string }, [string, string, string, string, number]>(`
-    select ${ARTICLE_COLUMNS}, s.${column} as at
+    select ${ARTICLE_COLUMNS}, s.last_viewed_at as at
     from user_article_states s join content_items ci on ci.id = s.content_item_id
-    where s.user_id = ? and s.${column} is not null and (s.${column} < ? or (s.${column} = ? and ci.id < ?))
-    order by s.${column} desc, ci.id desc limit ?
+    where s.user_id = ? and s.last_viewed_at is not null
+      and (s.last_viewed_at < ? or (s.last_viewed_at = ? and ci.id < ?))
+    order by s.last_viewed_at desc, ci.id desc limit ?
   `).all(userId, before, before, beforeId, count + 1);
   const page = rows.slice(0, count);
   const last = page.at(-1);
   return {
-    items: page.map((row) => ({ ...toArticle(row), [list === 'saved' ? 'savedAt' : 'viewedAt']: row.at })),
+    items: page.map((row) => ({ ...toArticle(row), viewedAt: row.at })),
     nextCursor: rows.length > count && last ? encodeCursor([last.at, last.id]) : null,
     hasMore: rows.length > count,
   };
+}
+
+// --- Saved list ------------------------------------------------------------------------
+
+/** Each sort is an ascending key; ties go newest first. */
+const SAVED_SORTS = {
+  newest: `''`,
+  quality: `printf('%.3f', 1 - ci.quality_score)`,
+  deck: `coalesce(d.deck_label, char(0x10ffff))`, // Saves from no current deck go last.
+} as const;
+export type SavedSort = keyof typeof SAVED_SORTS;
+export const SAVED_SORT_NAMES = Object.keys(SAVED_SORTS) as SavedSort[];
+
+export function listSaved(userId: string, options: { count: number; cursor?: string; sort: SavedSort; search: string; deckId: string }) {
+  const { count, cursor, sort, search, deckId } = options;
+  let after: [string, string, string, string] = [sort, '', '9999', ''];
+  if (cursor) {
+    after = decodeCursor(cursor, ['string', 'string', 'string', 'string']) as typeof after;
+    if (after[0] !== sort) throw invalid('This cursor belongs to a different sort order');
+  }
+  const [, key, savedAt, id] = after;
+  const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
+  const rows = db.query<ArticleRow & { at: string; k: string; decks: string }, any[]>(`
+    with decks as (
+      select ta.content_item_id, min(lower(coalesce(ut.label, t.label))) as deck_label,
+        json_group_array(json_object('id', t.id, 'label', coalesce(ut.label, t.label))) as decks,
+        max(t.id = ?) as in_deck
+      from user_article_states mine
+      join topic_articles ta on ta.content_item_id = mine.content_item_id
+      join user_topics ut on ut.topic_id = ta.topic_id and ut.user_id = mine.user_id
+      join topics t on t.id = ta.topic_id
+      where mine.user_id = ? and mine.saved_at is not null
+      group by ta.content_item_id
+    ), saved as (
+      select ${ARTICLE_COLUMNS}, s.saved_at as at, ${SAVED_SORTS[sort]} as k, coalesce(d.decks, '[]') as decks
+      from user_article_states s
+      join content_items ci on ci.id = s.content_item_id
+      left join decks d on d.content_item_id = ci.id
+      where s.user_id = ? and s.saved_at is not null
+        and (? = '' or d.in_deck = 1)
+        and (ci.title like ? escape '\\' or ci.summary like ? escape '\\')
+    )
+    select * from saved
+    where k > ? or (k = ? and (at < ? or (at = ? and id < ?)))
+    order by k, at desc, id desc limit ?
+  `).all(deckId, userId, userId, deckId, pattern, pattern, key, key, savedAt, savedAt, id, count + 1);
+  const page = rows.slice(0, count);
+  const last = page.at(-1);
+  return {
+    items: page.map((row) => ({ ...toArticle(row), savedAt: row.at, decks: JSON.parse(row.decks) as Array<{ id: string; label: string }> })),
+    nextCursor: rows.length > count && last ? encodeCursor([sort, last.k, last.at, last.id]) : null,
+    hasMore: rows.length > count,
+  };
+}
+
+/** Ids that are not saved are ignored, so a repeated request is harmless. */
+export function unsaveMany(userId: string, articleIds: string[]) {
+  return db.transaction(() => {
+    const saved = db.query<{ id: string }, [string, string]>(`
+      select content_item_id as id from user_article_states
+      where user_id = ? and saved_at is not null and content_item_id in (select value from json_each(?))
+    `).all(userId, toJson(articleIds)).map((row) => row.id);
+    for (const id of saved) applyAction(userId, id, { type: 'unsave' });
+    return saved;
+  })();
 }

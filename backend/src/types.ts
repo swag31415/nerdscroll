@@ -6,5 +6,3 @@ export interface AuthenticatedUser {
   role: UserRole;
   hasOnboarding: boolean;
 }
-
-export type WeightMap = Record<string, number>;

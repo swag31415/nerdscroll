@@ -1,126 +1,17 @@
-import type { WeightMap } from '../types';
+import { env } from '../config';
 import { db, nowIso } from '../utils/db';
 import { ApiError, decodeCursor, encodeCursor } from '../utils/http';
-import { parseJsonValue } from '../utils/json';
-import { ARTICLE_COLUMNS, toArticle, VISIBLE_TO_READER, type ArticleRow } from './articles';
+import { ARTICLE_COLUMNS, getArticle, requireArticle, toArticle, type ArticleRow } from './articles';
 import { refillCollections } from './collections';
-import { ELIGIBLE } from './ingestion';
-import { draw, rank, type Candidate, type MatchedTopic, type PickKind, type Reader, type Why } from './ranking';
-import { ensureProfile, fillingStatus, getUserTopics, refillUserTopics } from './topics';
+import { createDealer, type Why } from './dealer';
+import { fillingStatus, refillDecks } from './decks';
+import { addMoments, listMoments } from './moments';
+import { topUpStarterTopics } from './topics';
 
-const CANDIDATE_LIMIT = 3_000;
-const REPETITION_WINDOW = 8;
+export type { Why } from './dealer';
+
 const SESSIONS_PER_READER = 10;
-const LOW_WATER = 30;
-
-function loadReader(userId: string) {
-  ensureProfile(userId);
-  const profile = db.query<{ topic_weights: string; keyword_weights: string; surprise: number }, [string]>(`
-    select topic_weights, keyword_weights, surprise from user_profiles where user_id = ?
-  `).get(userId)!;
-  const topics = getUserTopics(userId);
-  const reader: Reader = {
-    categoryWeights: parseJsonValue<WeightMap>(profile.topic_weights, {}),
-    keywordWeights: parseJsonValue<WeightMap>(profile.keyword_weights, {}),
-    surprise: profile.surprise,
-    maxTopicWeight: Math.max(0, ...topics.map((topic) => topic.weight)),
-  };
-  return { reader, topics };
-}
-
-/** Unseen articles for this reader that the session does not hold yet. */
-function loadCandidates(userId: string, sessionId: string, topics: ReturnType<typeof getUserTopics>): Candidate[] {
-  const bySource = new Map<string, Set<string>>();
-  for (const link of db.query<{ topic_id: string; content_item_id: string }, [string]>(`
-    select ta.topic_id, ta.content_item_id from topic_articles ta join user_topics ut on ut.topic_id = ta.topic_id where ut.user_id = ?
-  `).all(userId)) {
-    const ids = bySource.get(link.content_item_id) || new Set();
-    ids.add(link.topic_id);
-    bySource.set(link.content_item_id, ids);
-  }
-
-  // Own topics first, so the limit can only cut discovery candidates.
-  const rows = db.query<{
-    id: string; quality_score: number; popularity_percentile: number | null; monthly_views: number | null;
-    fetched_at: string; categories: string; keywords: string;
-  }, [string, string, string, string]>(`
-    select ci.id, ci.quality_score, ci.popularity_percentile, ci.monthly_views, ci.fetched_at,
-      coalesce(cf.topics, '[]') as categories, coalesce(cf.keywords, '[]') as keywords
-    from content_items ci left join content_features cf on cf.content_item_id = ci.id
-    where ${ELIGIBLE} and ${VISIBLE_TO_READER}
-      and not exists (
-        select 1 from user_article_states s where s.user_id = ? and s.content_item_id = ci.id
-          and (s.first_viewed_at is not null or s.liked_at is not null or s.saved_at is not null or s.dismissed_at is not null)
-      )
-      and not exists (select 1 from feed_session_items i where i.session_id = ? and i.content_item_id = ci.id)
-    order by exists (
-      select 1 from topic_articles ta join user_topics ut on ut.topic_id = ta.topic_id
-      where ta.content_item_id = ci.id and ut.user_id = ?
-    ) desc, ci.quality_score desc, ci.id
-    limit ${CANDIDATE_LIMIT}
-  `).all(userId, userId, sessionId, userId);
-
-  return rows.map((row) => {
-    const categories = parseJsonValue<string[]>(row.categories, []);
-    const matched = topics.flatMap<MatchedTopic>((topic) => {
-      const { id, label, weight } = topic;
-      if (bySource.get(row.id)?.has(id)) return [{ id, label, weight, match: 'source' }];
-      return categories.includes(label.toLowerCase()) ? [{ id, label, weight, match: 'category' }] : [];
-    });
-    return {
-      id: row.id,
-      topics: matched.sort((a, b) => b.weight - a.weight),
-      categories,
-      keywords: parseJsonValue<string[]>(row.keywords, []),
-      quality: row.quality_score,
-      popularityPercentile: row.popularity_percentile,
-      monthlyViews: row.monthly_views,
-      addedAt: row.fetched_at,
-    };
-  });
-}
-
-/** Appends ranked items until the session holds `length`, or nothing is left. */
-function extendSession(userId: string, sessionId: string, length: number) {
-  const held = db.query<{ n: number }, [string]>('select count(*) as n from feed_session_items where session_id = ?').get(sessionId)!.n;
-  if (held >= length) return;
-
-  const { reader, topics } = loadReader(userId);
-  const candidates = loadCandidates(userId, sessionId, topics);
-  const onTopic = new Map(candidates.filter((item) => item.topics.length > 0).map((item) => [item.id, item]));
-  const others = new Map(candidates.filter((item) => item.topics.length === 0).map((item) => [item.id, item]));
-  const recentTopicIds = db.query<{ topic_id: string | null }, [string]>(`
-    select json_extract(why, '$.topics[0].id') as topic_id from feed_session_items
-    where session_id = ? order by position desc limit ${REPETITION_WINDOW}
-  `).all(sessionId).flatMap((row) => row.topic_id ?? []).reverse();
-  const now = Date.now();
-  const createdAt = nowIso();
-  const insert = db.query(`
-    insert into feed_session_items (session_id, position, content_item_id, score, why, created_at) values (?, ?, ?, ?, ?, ?)
-  `);
-
-  for (let position = held; position < length; position += 1) {
-    let pick: PickKind;
-    if (topics.length > 0 && others.size > 0 && draw(`${sessionId}:${position}`) < reader.surprise) pick = 'surprise';
-    else if (onTopic.size > 0) pick = 'topic';
-    // With surprise at 0, a reader with topics only ever gets those topics.
-    else if (others.size > 0 && (topics.length === 0 || reader.surprise > 0)) pick = 'library';
-    else break;
-
-    const pool = pick === 'topic' ? onTopic : others;
-    let best: { id: string; why: Why } | null = null;
-    for (const candidate of pool.values()) {
-      const why = rank(candidate, reader, { pick, recentTopicIds, seed: sessionId, now });
-      if (!best || why.score > best.why.score) best = { id: candidate.id, why };
-    }
-    pool.delete(best!.id);
-    insert.run(sessionId, position, best!.id, best!.why.score, JSON.stringify(best!.why), createdAt);
-    if (pick === 'topic') {
-      recentTopicIds.push(best!.why.topics[0].id);
-      if (recentTopicIds.length > REPETITION_WINDOW) recentTopicIds.shift();
-    }
-  }
-}
+const QUEUE_LIMIT = 50;
 
 function createSession(userId: string) {
   const id = crypto.randomUUID();
@@ -134,13 +25,33 @@ function createSession(userId: string) {
   return id;
 }
 
+function heldCount(sessionId: string) {
+  return db.query<{ n: number }, [string]>('select count(*) as n from feed_session_items where session_id = ?').get(sessionId)!.n;
+}
+
+/** Deals until the session holds `length` cards, or nothing is left. */
+function extendSession(userId: string, sessionId: string, held: number, length: number) {
+  const dealer = createDealer(userId, sessionId);
+  const insert = db.query(`
+    insert into feed_session_items (session_id, position, content_item_id, score, deck_id, why, created_at) values (?, ?, ?, ?, ?, ?, ?)
+  `);
+  for (let position = held; position < length; position += 1) {
+    const card = dealer.next(position);
+    if (!card) break;
+    insert.run(sessionId, position, card.id, card.why.score, card.why.deal.deck?.id ?? null, JSON.stringify(card.why), nowIso());
+    addMoments(userId, sessionId, position, dealer);
+  }
+  return { hasMore: dealer.hasNext(), startersAreLow: dealer.startersAreLow() };
+}
+
 /**
- * A session is an append-only ranked list. Pages are slices of it, so a cursor
- * always returns the same cards; new articles only ever join at the end.
+ * A session is an append-only list of dealt cards. Pages are slices of it, so a
+ * cursor always returns the same cards. Cards are dealt only when a page needs
+ * them, so mutes, weights and "next card" apply from the very next page.
  * Reading never marks anything as seen.
  */
 export function getFeed(userId: string, count: number, cursor?: string) {
-  const { sessionId, ...page } = db.transaction(() => {
+  const { sessionId, startersAreLow, ...page } = db.transaction(() => {
     let sessionId: string;
     let offset = 0;
     if (cursor) {
@@ -151,10 +62,12 @@ export function getFeed(userId: string, count: number, cursor?: string) {
       sessionId = createSession(userId);
     }
 
-    const held = db.query<{ n: number }, [string]>('select count(*) as n from feed_session_items where session_id = ?').get(sessionId)!.n;
+    const held = heldCount(sessionId);
     if (offset > held) throw new ApiError(400, 'INVALID_CURSOR', 'cursor is not valid');
-    // One extra item answers hasMore without a second ranking pass.
-    extendSession(userId, sessionId, offset + count + 1);
+    const end = offset + count;
+    const { hasMore, startersAreLow } = held > end
+      ? { hasMore: true, startersAreLow: false }
+      : extendSession(userId, sessionId, held, end);
     const rows = db.query<ArticleRow & { why: string; position: number }, [string, string, number, number]>(`
       select ${ARTICLE_COLUMNS}, i.why, i.position
       from feed_session_items i
@@ -162,19 +75,75 @@ export function getFeed(userId: string, count: number, cursor?: string) {
       left join user_article_states s on s.content_item_id = ci.id and s.user_id = ?
       where i.session_id = ? and i.position >= ?
       order by i.position limit ?
-    `).all(userId, sessionId, offset, count + 1);
-    const served = rows.slice(0, count);
+    `).all(userId, sessionId, offset, count);
+    const shown = rows.filter((row) => row.dismissed_at === null);
     return {
       sessionId,
-      items: served
-        .filter((row) => row.dismissed_at === null)
-        .map((row) => ({ ...toArticle(row), why: JSON.parse(row.why) as Why })),
-      nextCursor: encodeCursor([sessionId, offset + served.length]),
-      hasMore: rows.length > count,
+      startersAreLow,
+      items: shown.map((row) => ({ ...toArticle(row), why: JSON.parse(row.why) as Why })),
+      moments: listMoments(userId, sessionId, offset, offset + rows.length).map(({ position, ...moment }) => ({
+        ...moment, afterArticleId: shown.filter((row) => row.position <= position).at(-1)?.id ?? null,
+      })),
+      nextCursor: encodeCursor([sessionId, offset + rows.length]),
+      hasMore,
     };
   })();
 
-  refillUserTopics(userId, sessionId, LOW_WATER);
+  refillDecks(userId, sessionId);
+  if (startersAreLow && env.starterSeedArticles > 0) topUpStarterTopics();
   if (!page.hasMore) refillCollections();
   return { ...page, status: fillingStatus(userId) };
+}
+
+// --- "Add as next card" ----------------------------------------------------------------
+
+export function listQueue(userId: string) {
+  return db.query<ArticleRow, [string, string]>(`
+    select ${ARTICLE_COLUMNS} from feed_queue q join content_items ci on ci.id = q.content_item_id
+    left join user_article_states s on s.content_item_id = ci.id and s.user_id = ?
+    where q.user_id = ? order by q.created_at, q.rowid
+  `).all(userId, userId).map(toArticle);
+}
+
+/** Queued cards are dealt first on the next page, and stay queued until seen. */
+export function queueArticle(userId: string, articleId: string) {
+  requireArticle(userId, articleId);
+  const article = getArticle(userId, articleId);
+  if (article.state.read) throw new ApiError(409, 'ALREADY_READ', 'You have already read this article');
+  if (article.state.dismissed) throw new ApiError(409, 'ALREADY_DISMISSED', 'You said this article is not for you; undo that first');
+  const inFeed = db.query(`
+    select 1 from feed_session_items where content_item_id = ? and session_id = (
+      select id from feed_sessions where user_id = ? order by last_used_at desc, rowid desc limit 1
+    )
+  `).get(articleId, userId);
+  if (inFeed) throw new ApiError(409, 'ALREADY_DEALT', 'This article is already in your current feed');
+  if (listQueue(userId).length >= QUEUE_LIMIT) throw new ApiError(409, 'QUEUE_FULL', `At most ${QUEUE_LIMIT} articles can wait`);
+  db.query('insert into feed_queue (user_id, content_item_id, created_at) values (?, ?, ?) on conflict do nothing').run(userId, articleId, nowIso());
+  return article;
+}
+
+export function unqueueArticle(userId: string, articleId: string) {
+  return db.query('delete from feed_queue where user_id = ? and content_item_id = ?').run(userId, articleId).changes > 0;
+}
+
+// --- Offline ---------------------------------------------------------------------------------
+
+/** The latest cards dealt to this reader, newest first, without the parts only a live feed needs. */
+export function offlineCards(userId: string, count: number) {
+  return db.query<ArticleRow & { why: string }, [string, string, number]>(`
+    select ${ARTICLE_COLUMNS}, latest.why
+    from (
+      select i.content_item_id, i.why, i.created_at, i.position,
+        row_number() over (partition by i.content_item_id order by i.created_at desc) as copy
+      from feed_session_items i join feed_sessions f on f.id = i.session_id where f.user_id = ?
+    ) latest
+    join content_items ci on ci.id = latest.content_item_id
+    left join user_article_states s on s.content_item_id = ci.id and s.user_id = ?
+    where latest.copy = 1 and s.dismissed_at is null
+    order by latest.created_at desc, latest.position desc limit ?
+  `).all(userId, userId, count).map((row) => {
+    const { id, title, summary, url, image, grade, state } = toArticle(row);
+    const { deal } = JSON.parse(row.why) as Why;
+    return { id, title, summary, url, image, grade, saved: state.saved, read: state.read, deck: deal.deck?.label ?? null, kind: deal.kind };
+  });
 }

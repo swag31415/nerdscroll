@@ -11,7 +11,8 @@
     "test:e2e": "playwright test",
     "create-admin": "bun scripts/create-admin.ts",
     "backup": "bun scripts/backup.ts",
-    "restore": "bun scripts/restore.ts"
+    "restore": "bun scripts/restore.ts",
+    "reset-link": "bun scripts/reset-link.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
@@ -23,6 +24,7 @@
   },
   "dependencies": {
     "hono": "^4.13.28",
-    "ioredis": "^5.11.1"
+    "ioredis": "^5.11.1",
+    "parse5": "^8.1.1"
   }
 }

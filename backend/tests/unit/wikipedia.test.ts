@@ -1,5 +1,4 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import { extractKeywords } from '../../src/services/ingestion';
 import {
   fetchArticles, fetchImageLicences, fetchMonthlyViews, fetchSourceBatch, htmlToText, httpUrl, plainSearch,
   suggestTopics, trimSummary, UpstreamError, userAgent,
@@ -74,6 +73,5 @@ describe('Wikimedia client', () => {
     expect(httpUrl('javascript:alert(1)')).toBe('');
     expect(httpUrl('//upload.wikimedia.org/a.png')).toBe('https://upload.wikimedia.org/a.png');
     expect(trimSummary(`${'Word '.repeat(80)}end. ${'More '.repeat(100)}`)).toEndWith('end.');
-    expect(extractKeywords('Graph theory studies graphs and graph edges.')[0]).toBe('graph');
   });
 });

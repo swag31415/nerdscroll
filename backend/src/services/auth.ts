@@ -67,12 +67,16 @@ export async function createAdmin(email: string, password: string) {
 
 // --- Trusted devices -------------------------------------------------------------
 
-function hashToken(token: string) {
+export function hashToken(token: string) {
   return new Bun.CryptoHasher('sha256').update(token).digest('hex');
 }
 
+export function randomToken() {
+  return Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+}
+
 export function trustDevice(userId: string) {
-  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  const token = randomToken();
   db.transaction(() => {
     db.query('insert into trusted_devices (token_hash, user_id) values (?, ?)').run(hashToken(token), userId);
     db.query(`

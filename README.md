@@ -70,13 +70,30 @@ A value that does not make sense stops the server at startup.
 
 1. Choosing a topic queues a job. The worker walks the topic's source (a category tree, a search or a broad subject) 20 articles at a
    time. Articles and the position in the source are saved together, so a crash repeats a batch but never skips one.
-2. Articles without a usable summary are skipped. Images are kept only with a known licence, along with their credit.
-3. Later jobs add 30-day view counts and rank them into percentiles.
-4. The feed ranks unseen articles into an append-only list per session, which keeps pages stable. Topics that run low are topped up.
-5. Only a card that was on screen for a second counts as seen. Likes, saves, opens, dwell and dismissals adjust the reader's weights.
+2. Stubs, disambiguation pages and articles without a real summary are skipped, and the reasons counted. Images are kept only with a
+   known licence, along with their credit.
+3. Later jobs add 30-day view counts. Cards show how these compare with all of Wikipedia, but the score ignores them.
+4. The feed deals unseen articles into an append-only list per session, which keeps pages stable. A reader's decks take turns by
+   weight, and some cards are wild cards from starter decks they do not follow. Decks that run low are topped up.
+5. The score is a plain sum of terms, each with its evidence, and picks which card a deck deals.
+6. Only a card that was on screen for a second counts as seen. Saving an article, or reading it here for 30 seconds, teaches the feed.
+
+[docs/api.md](docs/api.md) has the exact numbers.
 
 Every Wikimedia call shares one per-minute budget with at most three connections, stops completely when told to slow down, and uses
 `maxlag` for background work.
+
+## Accounts
+
+Registration needs an invite code by default. Admins make them, and they expire after 14 days. The app sends no email. When someone
+forgets their password, an admin makes a one-time reset link and passes it on. An admin who is locked out makes one on the server:
+
+```bash
+docker compose exec backend bun run reset-link admin@example.com
+```
+
+A reset link lets whoever holds it into the account, so admins can take over any account. Readers can change their password, export
+their data and delete their account through the API.
 
 ## Schema migrations
 
@@ -110,6 +127,9 @@ bun audit
 ```
 
 No automated test calls Wikipedia.
+
+`bun run scripts/sample-popularity.ts 1000` measures a new random sample of Wikipedia articles for the popularity percentiles. It is
+slow on purpose. Paste its output into `src/services/popularity.ts`.
 
 ## Postgres snapshot import
 

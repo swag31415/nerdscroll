@@ -1,11 +1,19 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../middleware/auth';
-import { listArticles } from '../services/articles';
+import { changePassword, deleteAccount, exportAccount, signOutEverywhere } from '../services/account';
+import { listHistory, listSaved, SAVED_SORT_NAMES, unsaveMany, type SavedSort } from '../services/articles';
 import { deviceIsTrusted, trustDevice } from '../services/auth';
-import { readDeviceToken, setDeviceCookie } from '../utils/auth';
-import { countParam } from '../utils/http';
+import { enforce } from '../services/rateLimit';
+import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie } from '../utils/auth';
+import { countParam, invalid, readJson, type JsonObject } from '../utils/http';
 
 const me = new Hono();
+
+function password(body: JsonObject, name: string) {
+  const value = body[name];
+  if (typeof value !== 'string' || !value || value.length > 1024) throw invalid(`${name} must be 1-1024 characters`);
+  return value; // Never trimmed.
+}
 
 me.get('/', (c) => {
   const user = c.get('user');
@@ -15,7 +23,55 @@ me.get('/', (c) => {
   return c.json({ authenticated: true, user });
 });
 
-me.get('/saved', (c) => c.json(listArticles(requireAuth(c).id, 'saved', countParam(c, 20), c.req.query('cursor'))));
-me.get('/history', (c) => c.json(listArticles(requireAuth(c).id, 'history', countParam(c, 20), c.req.query('cursor'))));
+me.delete('/', async (c) => {
+  const { id } = requireAuth(c);
+  await deleteAccount(id, password(await readJson(c), 'password'));
+  clearSessionCookie(c);
+  return c.json({ success: true });
+});
+
+/** Other sign-ins end. This one stays. */
+me.put('/password', async (c) => {
+  const { id } = requireAuth(c);
+  const body = await readJson(c);
+  await changePassword(id, readSessionId(c.req.raw), password(body, 'currentPassword'), password(body, 'newPassword'));
+  setDeviceCookie(c, trustDevice(id));
+  return c.json({ success: true });
+});
+
+me.post('/sign-out-everywhere', (c) => {
+  signOutEverywhere(requireAuth(c).id);
+  clearSessionCookie(c);
+  return c.json({ success: true });
+});
+
+me.get('/export', (c) => {
+  const { id } = requireAuth(c);
+  enforce({ key: `export:${id}`, max: 10, windowSeconds: 3600 });
+  c.header('Content-Disposition', 'attachment; filename="nerdscroll-export.json"');
+  return c.json(exportAccount(id));
+});
+
+me.get('/saved', (c) => {
+  const { id } = requireAuth(c);
+  const sort = c.req.query('sort') || 'newest';
+  const search = (c.req.query('q') || '').trim();
+  if (!SAVED_SORT_NAMES.includes(sort as SavedSort)) throw invalid(`sort must be one of: ${SAVED_SORT_NAMES.join(', ')}`);
+  if (search.length > 100) throw invalid('q must be at most 100 characters');
+  return c.json(listSaved(id, {
+    count: countParam(c, 20), cursor: c.req.query('cursor'), sort: sort as SavedSort, search, deckId: c.req.query('deck') || '',
+  }));
+});
+
+me.post('/saved/remove', async (c) => {
+  const { id } = requireAuth(c);
+  const { articleIds } = await readJson(c);
+  if (!Array.isArray(articleIds) || articleIds.length < 1 || articleIds.length > 200 || articleIds.some((entry) => typeof entry !== 'string')) {
+    throw invalid('articleIds must be an array of 1-200 ids');
+  }
+  return c.json({ removed: unsaveMany(id, articleIds) });
+});
+
+me.get('/history', (c) => c.json(listHistory(requireAuth(c).id, countParam(c, 20), c.req.query('cursor'))));
 
 export default me;

@@ -25,7 +25,8 @@ describe('registration', () => {
     expect((await register('a@example.com')).json.code).toBe('INVITE_INVALID');
     expect((await register('a@example.com', invite.code.toLowerCase().replaceAll('-', ' '))).status).toBe(200);
     expect((await register('b@example.com', invite.code)).status).toBe(403);
-    expect((await call('/api/admin/invites', { cookie })).json.invites[0]).toMatchObject({ status: 'used', note: 'friend' });
+    expect((await call('/api/admin/invites', { cookie })).json.invites[0]).toMatchObject({ status: 'used', note: 'friend', usedAt: expect.any(String) });
+    expect(Date.parse(invite.expiresAt) - Date.now()).toBeGreaterThan(13.9 * 86_400_000);
     expect(JSON.stringify((await call('/api/admin/invites', { cookie })).json)).not.toContain('hash');
   });
 

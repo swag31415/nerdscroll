@@ -1,7 +1,7 @@
 import { env } from '../config';
 import { db, nowIso } from '../utils/db';
 import { ApiError } from '../utils/http';
-import { advanceSource, ingestArticle } from './ingestion';
+import { addSkips, advanceSource, ingestArticle, type SkipCounts } from './ingestion';
 import { enqueueJob, getJob, latestJob, PRIORITY, registerJob, toPublicJob } from './jobs';
 import { normalizeCategory } from './topics';
 import { categoryExists, lookupArticle } from './wikipedia';
@@ -83,15 +83,15 @@ function queueCategory(collectionId: string, category: string, wanted: number, p
 
 registerJob('ingest_collection_article', async (payload: { collectionId: string; articleId: string; title: string; createdBy: string }) => {
   if (!db.query('select 1 from seed_collections where id = ?').get(payload.collectionId)) return { result: { linked: 0 } };
-  const linked = await ingestArticle(payload.articleId, () => (
+  const skipped = await ingestArticle(payload.articleId, () => (
     linkArticle(payload.collectionId, payload.articleId, 'article', payload.title, payload.createdBy)
   ));
-  return { result: { linked: linked ? 1 : 0, skipped: linked ? 0 : 1 } };
+  return { result: { linked: skipped ? 0 : 1, skipped: skipped ?? {} } };
 });
 
 registerJob('ingest_collection_category', async (
   { collectionId, category, wanted }: { collectionId: string; category: string; wanted: number },
-  previous: { linked?: number; skipped?: number },
+  previous: { linked?: number; skipped?: SkipCounts },
 ) => {
   const source = db.query<{ cursor: string | null; created_by: string }, [string, string]>(`
     select cursor, created_by from collection_sources where collection_id = ? and category = ?
@@ -111,7 +111,7 @@ registerJob('ingest_collection_category', async (
   const linked = (previous.linked || 0) + step.linked;
   return {
     again: !step.exhausted && linked < wanted,
-    result: { linked, skipped: (previous.skipped || 0) + step.skipped, exhausted: step.exhausted },
+    result: { linked, skipped: addSkips(previous.skipped || {}, step.skipped), exhausted: step.exhausted },
   };
 });
 

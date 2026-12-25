@@ -11,6 +11,7 @@ export const SPARSE = {
   noImage: (id: number) => id % 3 === 0,
   noLicence: (id: number) => id % 7 === 0,
   noViews: (id: number) => id % 11 === 0,
+  stub: (id: number) => id % 19 === 0,
 };
 
 const CATEGORIES: Record<string, { pages: number[]; subcats: string[] }> = {
@@ -37,6 +38,30 @@ export function fixtureTitle(id: number) {
   return id % 17 === 0 ? `Article ${id} ${HOSTILE}` : `Article ${id}`;
 }
 
+/** The shapes real article HTML has, plus things that must never reach a reader. */
+export function articleHtml(id: number) {
+  const figure = (file: string, caption: string) => `<figure typeof="mw:File/Thumb"><a href="/wiki/File:${file}" class="mw-file-description"><img src="//thumb.wikimedia.org/fixture/${id}.png" width="250" height="162" onload="window.__xss=1"></a><figcaption>${caption}</figcaption></figure>`;
+  return `<div class="mw-content-ltr mw-parser-output" lang="en">
+    <div role="note" class="hatnote">HATNOTE</div>
+    <table class="infobox"><tbody><tr><td>INFOBOX</td></tr></tbody></table>
+    <style>.x{color:red}</style><script>window.__xss=1</script>
+    <p onclick="window.__xss=1">Article ${id} links to <a href="/wiki/Article_41" title="Article 41">another</a>, a <a href="/wiki/File:X.png">file</a>,
+      a <a href="javascript:window.__xss=1">trap</a> and <a class="external text" href="https://example.org/?a=1&amp;b=2">a site</a>.<sup class="reference"><a href="#cite_1">[1]</a></sup></p>
+    ${figure(`Picture_${id === 210 ? 211 : id}.png`, 'A <b>bold</b> caption')}
+    ${figure('Picture_7.png', 'UNLICENSED')}
+    <div class="mw-heading mw-heading2"><h2 id="History">History</h2></div>
+    <p>${'word '.repeat(460)}</p>
+    <div class="mw-heading mw-heading3"><h3 id="Early">Early &lt;years&gt;</h3></div>
+    <p>It says &lt;img src=x onerror=window.__xss=1&gt; and <svg><desc><img src=x onerror=window.__xss=1></desc></svg>
+      <iframe src="https://evil.example"></iframe><span class="mwe-math-element"><img src="https://wikimedia.org/api/rest_v1/media/math/render/svg/abc" alt="{\\displaystyle x}"></span>
+      <math class="mwe-math-element" display="block" onclick="x"><mi mathvariant="normal" href="javascript:x">E</mi><mo>&lt;</mo><mtext><img src=x onerror=window.__xss=1><b>B</b></mtext><annotation-xml encoding="text/html"><style><img src=x onerror=window.__xss=1></style></annotation-xml></math></p>
+    <table class="wikitable" style="position:fixed"><tbody><tr><th colspan="2" onmouseover="x">Head</th></tr><tr><td>1</td><td>2</td></tr></tbody></table>
+    <div class="mw-heading mw-heading2"><h2 id="References">References</h2></div>
+    <div class="mw-heading mw-heading3"><h3 id="Books">Books</h3></div><p>BOOKLIST</p>
+    <div role="navigation" class="navbox">NAVBOX</div>
+  </div>`;
+}
+
 export function startFakeWikimedia(port = 0) {
   const requests: Array<{ params: Record<string, string>; userAgent: string }> = [];
   const failures: Response[] = [];
@@ -54,7 +79,14 @@ export function startFakeWikimedia(port = 0) {
     const pages = ids.map((id, index) => {
       if (id >= 99_000_000) return { pageid: id, missing: true } as any;
       const result: any = page(id);
-      if (props.includes('info')) result.canonicalurl = `https://en.wikipedia.org/wiki/Article_${id}`;
+      if (props.includes('info')) {
+        result.canonicalurl = `https://en.wikipedia.org/wiki/Article_${id}`;
+        result.length = SPARSE.stub(id) ? 900 : 20_000;
+      }
+      if (props.includes('pageassessments')) {
+        const grade = SPARSE.stub(id) ? 'Stub' : id % 23 === 0 ? 'FA' : id % 10 === 0 ? 'GA' : 'C';
+        result.pageassessments = { 'WikiProject One': { class: 'C' }, 'WikiProject Two': { class: grade }, 'WikiProject Three': { class: grade } };
+      }
       if (props.includes('extracts') && index >= excontinue && index < excontinue + 20) {
         result.extract = SPARSE.noSummary(id) ? '' : `Article ${id} is a fixture about subject ${id % 9}. It has a <b>second</b> sentence with enough detail to be useful to a reader.`;
       }
@@ -89,6 +121,10 @@ export function startFakeWikimedia(port = 0) {
   }
 
   function answer(params: URLSearchParams): any {
+    if (params.get('action') === 'parse') {
+      const id = Number(params.get('pageid'));
+      return { parse: { title: fixtureTitle(id), pageid: id, revid: 77, text: articleHtml(id) } };
+    }
     if (params.get('generator') === 'search') {
       const text = (params.get('gsrsearch') || '').toLowerCase();
       return {

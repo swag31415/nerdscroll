@@ -4,11 +4,14 @@ JSON over HTTP under `/api`, on the same origin as the frontend.
 
 - [Conventions](#conventions)
 - [Accounts](#accounts)
-- [Topics and preferences](#topics-and-preferences)
+- [Topics](#topics)
+- [Decks](#decks)
 - [Feed](#feed)
 - [Article object](#article-object)
 - [The `why` object](#the-why-object)
-- [Article actions, saved list and history](#article-actions-saved-list-and-history)
+- [Article actions](#article-actions)
+- [Reader](#reader)
+- [Saved list, history and offline](#saved-list-history-and-offline)
 - [Analytics](#analytics)
 - [Admin](#admin)
 - [Health](#health)
@@ -27,7 +30,7 @@ from the session. No route accepts a user id.
 **Timestamps** are UTC ISO 8601 strings, such as `2026-12-25T18:18:32.123000Z`.
 
 **Text is plain text.** Titles, summaries, labels and credits can contain `<` and `&`. Render them with `textContent`. URL
-fields are always `http` or `https`.
+fields are always `http` or `https`. The only HTML is `sections[].html` in the [reader](#reader), which is sanitised.
 
 **Errors** have one shape. Branch on `code`; `error` is for people and may change.
 
@@ -42,9 +45,10 @@ fields are always `http` or `https`.
 | 401 | `INVALID_CREDENTIALS` | Wrong email or password |
 | 403 | `ADMIN_REQUIRED` | The account is not an admin |
 | 403 | `INVITE_INVALID`, `REGISTRATION_CLOSED` | Registration refused |
+| 403 | `WRONG_PASSWORD`, `RESET_INVALID` | The current password or reset link is not right |
 | 403 | `CROSS_ORIGIN` | Write from another origin |
-| 404 | `ARTICLE_NOT_FOUND`, `CATEGORY_NOT_FOUND`, `TOPIC_NOT_FOUND`, `COLLECTION_NOT_FOUND`, `JOB_NOT_FOUND`, `INVITE_NOT_FOUND`, `NOT_FOUND` | No such thing, or not available to this reader |
-| 409 | `EMAIL_ALREADY_EXISTS`, `COLLECTION_NAME_TAKEN`, `TOPIC_LIMIT`, `JOB_NOT_FAILED` | Conflicts with the current state |
+| 404 | `ARTICLE_NOT_FOUND`, `CATEGORY_NOT_FOUND`, `TOPIC_NOT_FOUND`, `COLLECTION_NOT_FOUND`, `JOB_NOT_FOUND`, `INVITE_NOT_FOUND`, `MUTE_NOT_FOUND`, `MEMBER_NOT_FOUND`, `NOT_FOUND` | No such thing, or not available to this reader |
+| 409 | `EMAIL_ALREADY_EXISTS`, `COLLECTION_NAME_TAKEN`, `TOPIC_LIMIT`, `JOB_NOT_FAILED`, `ALREADY_READ`, `ALREADY_DEALT`, `ALREADY_DISMISSED`, `QUEUE_FULL`, `LAST_ADMIN` | Conflicts with the current state |
 | 410 | `CURSOR_EXPIRED` | The feed session is gone; start again without a cursor |
 | 413, 415 | `BODY_TOO_LARGE`, `UNSUPPORTED_MEDIA_TYPE` | Body too big, or not JSON |
 | 429 | `RATE_LIMITED` | Wait `Retry-After` seconds |
@@ -89,7 +93,24 @@ client (20 in 15 minutes) and per account (50 an hour). A browser that has signe
 
 Always `{ "success": true }`.
 
-## Topics and preferences
+### Managing the account
+
+| Request | Body | Effect |
+|---|---|---|
+| `PUT /api/me/password` | `{ currentPassword, newPassword }` | Changes the password. Every other sign-in and remembered device ends; this one stays |
+| `POST /api/me/sign-out-everywhere` | | Ends every sign-in, this one too |
+| `GET /api/me/export` | | Everything stored about the reader, as a JSON download. 10 an hour |
+| `DELETE /api/me` | `{ password }` | Deletes the account, its history, its own topics and articles only it had. No undo |
+| `POST /api/auth/reset` | `{ token, newPassword }` | Sets a password from a reset link and ends every sign-in. Public. Does not sign in |
+
+A wrong current password is `403 WRONG_PASSWORD`, limited to 5 in 15 minutes. The only admin account cannot be deleted
+(`409 LAST_ADMIN`). Existing backups keep a deleted account until they are pruned.
+
+**Reset links.** The app cannot send email. An admin makes a link (see [Admin](#admin)) and passes it on. It looks like
+`/#reset=TOKEN`, works once within 24 hours, and a newer link replaces it. The token sits after `#` so it stays out of server logs.
+The page reads it and calls `POST /api/auth/reset`.
+
+## Topics
 
 ### Topic keys
 
@@ -129,20 +150,30 @@ Groups are `Science`, `Technology`, `Society`, `Culture` and `Life`. `articleCou
 `type` is `starter`, `category` or `search`. For a category, `articleCount` counts its direct pages only. If Wikipedia cannot
 answer, the status is still 200 with `partial: true` and only the matching starter topics.
 
-### `GET /api/preferences`
+## Decks
+
+A deck is a topic the reader follows, with their own name and weight for it.
+
+### `GET /api/decks`
 
 ```json
 {
-  "surprise": 0.15,
-  "limits": { "minTopics": 1, "maxTopics": 20 },
-  "topics": [{
-    "id": "…", "key": "category:Roman law", "label": "Roman law", "starter": false, "weight": 1,
-    "status": "filling", "articleCount": 19, "targetCount": 60, "nextAttemptAt": null
-  }]
+  "wildRate": 0.2,
+  "decks": [{
+    "id": "…", "key": "category:Roman law", "label": "Roman law", "starter": false,
+    "weight": 1.5, "sharePercent": 48, "mutedUntil": null,
+    "status": "filling", "articleCount": 19, "targetCount": 60, "unreadCount": 12, "savedCount": 2, "nextAttemptAt": null
+  }],
+  "mutes": [{ "id": "…", "deckId": "…", "label": "Physics", "until": "2027-01-01T12:00:00.000000Z" }],
+  "nicheFloor": { "minMonthlyViews": 80, "until": "…", "because": [{ "articleId": "…", "title": "…" }] },
+  "limits": { "maxDecks": 20, "weight": { "min": 0.25, "max": 3, "step": 1.5 } }
 }
 ```
 
-`weight` starts at 1 and moves between 0.2 and 2 with feedback.
+- `sharePercent` is the deck's real share of the feed: its weight over the total weight of decks that have unread cards and are
+  not muted, times what wild cards leave over. It is 0 while a deck is muted or has nothing to deal.
+- `mutes` also lists things that are not the reader's decks: a wild card's topic (`deckId` set), or a category (`deckId` null).
+- `nicheFloor` is null unless "too niche" is in force. To end it early, undo the dismissals in `because`.
 
 | `status` | Meaning |
 |---|---|
@@ -153,18 +184,46 @@ answer, the status is still 200 with `partial: true` and only the matching start
 | `empty` | Wikipedia has no usable articles for it |
 | `failed` | Gave up after repeated errors. The feed tries again after an hour |
 
-Every write below returns this same object. Choosing a topic only queues work, so writes never wait for Wikipedia. Changes
-are limited to 60 an hour.
+Every write returns this same object. Adding a deck only queues work, so writes never wait for Wikipedia. Adding is limited to 60 an
+hour, together with the preference routes below.
 
 | Request | Body | Effect |
 |---|---|---|
-| `PATCH /api/preferences` | `{ "surprise": 0.3 }` | Sets surprise, 0 to 1 |
-| `PUT /api/preferences/topics` | `{ "topics": ["starter:physics", …] }` | Replaces all topics (1-20). Topics that stay keep their weight |
-| `POST /api/preferences/topics` | `{ "topic": "black holes" }` | Adds one |
-| `DELETE /api/preferences/topics/:id` | none | Removes one by `id`. The last one may be removed |
-| `POST /api/preferences/onboarding` | `{ "topics": […] }` | Like `PUT`, but asks for 3-10 |
+| `POST /api/decks` | `{ key, label?, weight? }` | Follows a [topic key](#topic-keys) |
+| `PATCH /api/decks/:id` | `{ adjust: "more" }` or `"fewer"` | "More like this", "Fewer Physics": weight × or ÷ 1.5, within the limits |
+| `PATCH /api/decks/:id` | `{ weight?, label? }` | Sets them directly. An empty label restores the topic's own name |
+| `DELETE /api/decks/:id` | | Stops following it |
+| `PUT /api/decks/:id/mute` | `{ days? }` | Mutes for 1-90 days, 7 by default |
+| `DELETE /api/decks/:id/mute` | | Unmutes |
+| `DELETE /api/decks/mutes/:id` | | Ends any entry in `mutes` |
 
-`surprise` is the chance that each card comes from outside the reader's topics. At 0 a reader with topics only gets those topics.
+For "more like this" on a card, use `why.deal.deck`. If the card was a wild card, `POST` that deck's `key` instead: the reader does
+not follow it yet.
+
+### `GET /api/decks/learned`
+
+Topics the reader keeps returning to but has no deck for. "Make this a deck" is `POST /api/decks` with the `key`.
+
+```json
+{ "topics": [{
+  "key": "category:Ancient Greek astronomers", "label": "Ancient Greek astronomers", "strength": 4.5, "articleCount": 2,
+  "evidence": [{ "type": "saved", "articleId": "13600", "title": "Hipparchus", "at": "…", "points": 3 }]
+}] }
+```
+
+They are Wikipedia categories shared by at least two articles the reader saved or read. Hidden, maintenance and over-specific
+categories (births, alumni, years, long names) are left out.
+
+### Preferences
+
+`GET /api/preferences` returns `{ wildRate, topics, limits }`, where `topics` are the deck objects above.
+
+| Request | Body | Effect |
+|---|---|---|
+| `PATCH /api/preferences` | `{ "wildRate": 0.3 }` | Sets the wild card rate, 0 to 1. The default is 0.2 |
+| `POST /api/preferences/onboarding` | `{ "topics": ["starter:physics", …] }` | Replaces all decks, asking for 3-10 |
+| `PUT /api/preferences/topics` | `{ "topics": […] }` | Replaces all decks (1-20). Ones that stay keep their name and weight |
+| `POST /api/preferences/topics`, `DELETE /api/preferences/topics/:id` | `{ "topic": "…" }` | Older forms of adding and removing a deck |
 
 ## Feed
 
@@ -175,24 +234,54 @@ are limited to 60 an hour.
 ```json
 {
   "items": [{ "id": "25202", "title": "Quantum mechanics", "…": "…", "why": { "…": "…" } }],
+  "moments": [],
   "nextCursor": "WyI…",
   "hasMore": true,
-  "status": { "filling": true, "topics": [{ "…": "as in /api/preferences" }] }
+  "status": { "filling": true, "topics": [{ "…": "deck objects, as in /api/decks" }] }
 }
 ```
 
-- A feed is an append-only ranked list. A cursor always returns the same cards, however many articles arrive meanwhile. New
-  articles join further down.
-- **Fetching never marks anything as seen.** Unread cards come back in the next new feed. Viewed, liked, saved and dismissed
-  ones do not.
+- A feed is an append-only list of dealt cards. A cursor always returns the same cards and moments, however much arrives meanwhile.
+- Cards are dealt only when a page asks for them. Mutes, weights and queued cards therefore apply from the next page.
+- **Fetching never marks anything as seen.** Unread cards can come back in the next new feed. Viewed, liked, saved, dismissed and
+  read ones do not.
 - `nextCursor` is always present. When `hasMore` is false, keep it: the same cursor returns more once more has arrived. If
   `status.filling` is true, poll every few seconds.
 - A page can hold fewer than `count` items while `hasMore` is true, because cards dismissed since are left out. Rely on `hasMore`.
 - Feeds last 7 days from last use, and each reader keeps the 10 most recent. After that a cursor returns `410`.
 
+### Moments
+
+Show each one after the card `afterArticleId`, or at the top of the page when it is null.
+
+```json
+{ "type": "recap", "afterArticleId": "…",
+  "topic": { "type": "category", "label": "Ancient Greek astronomers", "key": "category:Ancient Greek astronomers" },
+  "reads": [{ "articleId": "13600", "title": "Hipparchus", "readMs": 184000 }],
+  "goDeeper": { "…": "an unread article object, or null" } }
+
+{ "type": "resurface", "afterArticleId": "…", "savedAt": "…", "article": { "…": "article object" } }
+```
+
+- **recap** can follow every 20th card. It names the category (`topic.type` is `category`), or failing that the deck (`deck`), that
+  the most of the last day's reads share. It needs at least two such reads, so there is often none.
+- **resurface** can follow the 10th, 30th, 50th card and so on: a card saved more than 14 days ago and still unread. The same card
+  waits another 14 days before it returns.
+
+### Add as next card
+
+| Request | Effect |
+|---|---|
+| `PUT /api/articles/:id/queue` | `{ queued: true, article }`. The card is dealt first on the next page |
+| `DELETE /api/articles/:id/queue` | Undo. `{ queued: false }` |
+| `GET /api/feed/queue` | `{ items }`, up to 50 |
+
+It affects the next page fetched, not cards the client already holds. A card leaves the queue when it is viewed, read or dismissed.
+Refused with `409` when already read, dismissed, or in the current feed.
+
 ### `GET /api/feed/status`
 
-Just the `status` object, for a "filling your feed" indicator that does not load cards.
+The `status` object alone, for a "filling your feed" indicator that does not load cards.
 
 ### `POST /api/feed/events`
 
@@ -201,20 +290,20 @@ Reports what the reader did. Send 1-50 events.
 ```json
 { "events": [
   { "articleId": "25202", "type": "viewed", "visibleMs": 1200 },
-  { "articleId": "25202", "type": "dwell", "visibleMs": 14500 },
+  { "articleId": "25202", "type": "read", "readId": "a-new-uuid-per-opening", "activeMs": 45000 },
   { "articleId": "25202", "type": "opened" }
 ] }
 ```
 
 | `type` | Send when |
 |---|---|
-| `viewed` | At least half the card has been on screen for a second. `visibleMs` must be 1000 or more. Marks it as seen |
-| `dwell` | The card leaves the screen or the page is hidden. `visibleMs` is the total time visible so far, not the time since load |
-| `opened` | The reader follows the link to Wikipedia. Also marks it as seen |
+| `viewed` | At least half the card has been on screen for a second. `visibleMs` must be 1000 or more. Marks it as seen, nothing else |
+| `read` | Every 10 seconds or so in the in-app reader, and when it closes. `activeMs` is the active time in this opening so far. `readId` is 8-64 characters, new for each opening |
+| `opened` | The reader follows the link to Wikipedia. Marks it as seen |
 
-Returns `{ "accepted": 3, "unknownArticleIds": [] }`. Events are safe to repeat: the longest dwell counts, up to 60 seconds
-for ranking. For a card taller than the window, treat covering half the window as half visible.
-`frontend/visibility.js` does all of this.
+Returns `{ "accepted": 3, "unknownArticleIds": [] }`. Events are safe to repeat: the longest time per `readId` counts. Pause the
+timer while the tab is hidden or the reader is idle. An article counts as read once its openings add up to 30 seconds.
+`frontend/visibility.js` handles `viewed`.
 
 ## Article object
 
@@ -230,100 +319,151 @@ for ranking. For a card taller than the window, treat covering half the window a
     "license": "CC BY-SA 4.0", "licenseUrl": "https://creativecommons.org/licenses/by-sa/4.0",
     "artist": "PoorLeno", "credit": "Own work", "sourceUrl": "https://commons.wikimedia.org/wiki/File:…"
   },
-  "categories": ["quantum mechanics"],
+  "categories": ["Quantum mechanics"],
   "collections": ["Staff picks"],
-  "popularity": { "percentile": 96.15, "monthlyViews": 51221, "checkedAt": "2026-12-25T18:20:00.000000Z" },
+  "grade": "GA",
+  "popularity": { "percentile": 98, "monthlyViews": 51221, "checkedAt": "2026-12-25T18:20:00.000000Z" },
   "addedAt": "2026-12-25T18:18:32.000000Z",
-  "state": { "viewed": false, "opened": false, "liked": false, "saved": false, "dismissed": false }
+  "state": { "viewed": false, "opened": false, "liked": false, "saved": false, "dismissed": false, "read": false, "readMs": 0 }
 }
 ```
 
 - `image` is null when there is none or its licence is unknown. In an image, `width`, `height`, `licenseUrl`, `artist`, `credit`
   and `sourceUrl` can each be null. Show the credit and licence wherever the image appears.
-- `categories` holds up to five lower-case Wikipedia categories. `collections` names the published collections it is in.
+- `grade` is Wikipedia's own rating: `FA`, `FL`, `GA`, `A`, `B`, `C`, `List`, `Start`, `Stub`, or null when unrated.
+- `categories` holds up to five Wikipedia categories. `collections` names the published collections it is in.
 - `monthlyViews` is reader views over the trailing 30 days, checked every 30 days.
 
-**What `popularity.percentile` means.** It ranks `monthlyViews` from 0 (least read) to 100 among the articles *in this library*
-that can appear in feeds and have view data. Ties share the midpoint. It is not a rank across all of Wikipedia: the library
-leans towards well-known articles, so a low value means "obscure for NerdScroll". Articles without view data are left out of the
-ranking and get `null`, as does everything until 20 articles have data. For a "rare find" badge, use something like
-`percentile !== null && percentile <= 10`, and never treat null as rare.
+**What `popularity.percentile` means.** The share of all English Wikipedia articles with fewer monthly views, 0 to 99. It uses fixed
+thresholds from a random sample of articles (1,000 articles on 2026-12-25; see `backend/src/services/popularity.ts`), so treat it
+as good to a few points. Most of Wikipedia is read very little, so well-known subjects are nearly all above 90. It is null when
+Wikimedia has no view data. **It is for display only and never part of the score.**
 
 ## The `why` object
 
-This is the ranking function's own output for the card, saved when the card was ranked.
+This is the dealer's own record for the card, saved when the card was dealt.
 
 ```json
 {
-  "pick": "topic",
-  "surprise": false,
-  "surpriseSetting": 0.15,
-  "score": 0.6981,
-  "topics": [{ "id": "…", "label": "Physics", "weight": 1, "match": "source" }],
-  "interests": [{ "label": "nobel laureates in physics", "weight": 1.5 }],
-  "popularity": { "percentile": 96.15, "monthlyViews": 51221 },
-  "freshness": { "value": 0.9999, "addedAt": "2026-12-25T18:18:32.000000Z" },
-  "components": [
-    { "name": "topic", "value": 1, "weight": 0.45, "contribution": 0.45 }
+  "deal": { "kind": "deck", "deck": { "id": "…", "key": "starter:space", "label": "Space" }, "sharePercent": 40, "wildRate": 0.2 },
+  "score": 48,
+  "terms": [
+    { "key": "deck", "label": "From your Space deck", "value": 30, "evidence": { "deckId": "…", "deckKey": "starter:space", "weight": 1, "match": "source" } },
+    { "key": "interest", "label": "Learned interest: Ancient Greek astronomers", "value": 5, "evidence": {
+      "categories": ["Ancient Greek astronomers"], "signalCount": 1,
+      "signals": [{ "type": "read", "articleId": "13600", "title": "Hipparchus", "at": "2026-11-03T18:02:11.000000Z", "points": 1.56, "readMs": 180000 }]
+    } },
+    { "key": "quality", "label": "Wikipedia Good Article", "value": 8, "evidence": { "grade": "GA" } },
+    { "key": "freshness", "label": "New this week", "value": 5, "evidence": { "addedAt": "…" } }
   ]
 }
 ```
 
-| `pick` | Meaning |
-|---|---|
-| `topic` | Matches a chosen topic |
-| `surprise` | Drawn by the surprise setting from outside the reader's topics |
-| `library` | Nothing from the reader's topics was available, or they have none |
+`score` is exactly the sum of `terms[].value`. Values are whole numbers and nothing is scaled. A term is listed only when it applies.
 
-`score` is exactly the sum of `components[].contribution`, and each contribution is `value × weight`. Compare scores only between
-cards with the same kind of `pick`.
+| `key` | Value | Evidence |
+|---|---|---|
+| `deck` | 30 × deck weight, once per deck it matches | `match` is `source` (fetched for the deck) or `category` (shares its name) |
+| `interest` | 0 to 25, flattening out as signals add up | Up to three saves, reads or likes that share a category |
+| `quality` | 12 for Featured, 8 for Good | `grade` |
+| `freshness` | 5 | Joined the library in the last 7 days. Dealt cards are always unseen |
+| `passed` | -5 per similar card, down to -20 | Cards passed on without a reason in the last 30 days that share a category |
 
-| Component | `topic` weight | `surprise`, `library` weight | Value |
-|---|---|---|---|
-| `topic` | 0.45 | – | Weight of the best matching topic, relative to the reader's strongest |
-| `interests` | 0.2 | 0.1 | Learned liking for its Wikipedia categories, -1 to 1 |
-| `keywords` | 0.1 | – | Learned liking for its keywords, -1 to 1 |
-| `quality` | 0.1 | 0.2 | Summary length and whether it has an image |
-| `freshness` | 0.1 | 0.1 | Halves every 14 days since the article joined the library |
-| `popularity` | 0.05 | – | Percentile / 100, or 0.5 when unknown |
-| `obscurity` | – | 0.4 | 1 minus popularity |
-| `variety` | – | 0.2 | A random draw that is fixed for this feed |
-| `repetition` | -0.25 | – | Share of the last eight topic cards with the same main topic |
+**The score does not decide everything, and the UI should not say it does.** Decks take turns by weight, so `sharePercent` holds.
+The score decides which card a deck puts down when its turn comes. Ties are broken at random.
 
-`topics[].match` is `source` when the article was fetched for the topic, or `category` when one of its Wikipedia categories has
-the topic's name. `interests` lists the five strongest matches, and negative weights are dislikes.
+| `deal.kind` | Meaning | `deck` |
+|---|---|---|
+| `deck` | One of the reader's decks took its turn | That deck |
+| `wild` | A wild card, or the reader's decks ran out | The starter deck it came from |
+| `queued` | The reader added it as their next card | null |
+| `library` | The reader has no decks, or nothing else was left | A starter deck, or null for a published collection |
 
-**Learning.** Each article adds one signal based on its current state: like +1.5, save +1, open +0.75, and up to +0.5 for a minute
-of dwell. A dismissal replaces all of these with -2 for `not_interested` or -0.5 for the other reasons. Repeating an action
-changes nothing, and undoing it takes the signal back.
+Wild cards come only from the 30 starter decks that the reader does not follow, each equally likely. At a rate of 0, a reader with
+decks gets nothing else. Articles that another member's own topics brought in are never dealt to anyone else.
 
-## Article actions, saved list and history
+**Learning.** Interests are worked out from the reader's current saves and reads each time, so undoing something removes its whole
+effect. A save is worth 3 points. A read is worth 1 at 30 seconds, rising to 2 at five minutes. A like is worth 2, for the current UI.
+Views, scrolling past and following the link to Wikipedia are worth nothing.
+
+## Article actions
 
 All are safe to repeat and return `{ "articleId": "25202", "state": { … } }`.
 
 | Request | Effect |
 |---|---|
-| `PUT` / `DELETE /api/articles/:id/like` | Like or unlike. Liking clears a dismissal |
 | `PUT` / `DELETE /api/articles/:id/save` | Save or unsave |
-| `PUT /api/articles/:id/dismiss` | "Not for me". Optional body `{ "reason": "…" }`. Clears a like |
-| `DELETE /api/articles/:id/dismiss` | Undoes a dismissal |
+| `PUT /api/articles/:id/dismiss` | "Not for me". Optional body `{ "reason": "…" }`. Also returns `mutes` |
+| `DELETE /api/articles/:id/dismiss` | Undoes it and everything it caused. Also returns `mutes` |
+| `PUT` / `DELETE /api/articles/:id/like` | Like or unlike. For the current UI |
 
-`reason` is `not_interested` (the default), `already_know`, `low_quality` or `other`.
+| `reason` | Effect, besides hiding the card |
+|---|---|
+| `topic_now` | Mutes the deck that dealt it for 7 days, or its main category if no deck did |
+| `known` | None |
+| `too_niche` | For 30 days, hides articles read less than twice as much as this one, up to the 90th percentile |
+| `poor_article` | None |
+| left out | Similar cards lose points for 30 days (the `passed` term) |
 
 An article that this reader's feed could not show, and never has, returns `404`.
 
-### `GET /api/me/saved` and `GET /api/me/history`
+## Reader
 
-`count` defaults to 20. Newest first. Items are article objects plus `savedAt` or `viewedAt`. History uses the latest view.
-`nextCursor` is null on the last page.
+| Request | Use |
+|---|---|
+| `GET /api/articles/:id/reader` | Open a card |
+| `GET /api/reader?title=Marie Curie` | Follow a link inside an article. Redirects are followed. The article can then be saved, queued and so on |
 
 ```json
-{ "items": [{ "id": "25202", "savedAt": "2026-12-25T18:30:00.000000Z", "…": "…" }], "nextCursor": null, "hasMore": false }
+{
+  "article": { "…": "article object" },
+  "revisionId": 1390776517, "words": 7877, "readMinutes": 34,
+  "images": [{ "url": "…", "width": 250, "height": 162, "caption": "…", "license": "CC BY-SA 4.0", "licenseUrl": "…", "artist": "…", "credit": "…", "sourceUrl": "…" }],
+  "sections": [{ "level": 1, "title": "", "html": "<p>…</p>" }, { "level": 2, "title": "Life and work", "html": "…" }]
+}
 ```
+
+- The first section is the lead: `level` 1, no title. `level` is the heading level. `title` is plain text and is not in the `html`.
+  A section can have empty `html` when it only introduces subsections.
+- `html` is safe for `innerHTML`. Tags and attributes come from an allowlist, with no scripts, styles, ids or event handlers.
+- Links to articles look like `<a href="#article/Marie%20Curie" data-title="Marie Curie">`. Open `data-title` with the title route.
+  Other links open in a new tab.
+- Info boxes, navigation, hatnotes, references and galleries are left out. Tables, quotes and formulas (MathML) are kept.
+- Figures already carry their credit and licence. Pictures with no known free licence are left out. `images` repeats them as data.
+- `readMinutes` assumes 230 words a minute.
+- Show `article.textLicense` and link `article.url`: the licence requires both.
+
+Text is cached for a day. Fetching is limited to 30 articles a minute per reader. Without `WIKIMEDIA_CONTACT` the whole server gets
+8 Wikipedia requests a minute, so opening several new articles quickly returns `503`.
+
+## Saved list, history and offline
+
+### `GET /api/me/saved`
+
+| Query | Meaning |
+|---|---|
+| `sort` | `newest` (default), `quality` (best Wikipedia rating first) or `deck` (by deck name) |
+| `q` | Text to find in titles and summaries, up to 100 characters |
+| `deck` | A deck `id` |
+| `count`, `cursor` | 20 by default. Keep the other parameters the same while paging |
+
+Items are article objects plus `savedAt` and `decks: [{ id, label }]`. `nextCursor` is null on the last page.
+
+`POST /api/me/saved/remove` with `{ "articleIds": [1-200 ids] }` unsaves them and returns `{ "removed": [ids that were saved] }`.
+
+### `GET /api/me/history`
+
+Seen cards, latest first, as article objects plus `viewedAt`.
+
+### `GET /api/feed/offline?count=50`
+
+The last cards dealt to this reader, newest first, up to 50, for a service worker to keep:
+`{ textLicense, cards: [{ id, title, summary, url, image, grade, saved, read, deck, kind }] }`. Responses say `no-store`, which a
+service worker's own `cache.put` ignores. Clear that cache on sign-out: it is one reader's data.
 
 ## Analytics
 
-`GET /api/analytics/me/summary` returns the reader's own strongest `topInterests` and `keywordSignals`, a `summary` of
+`GET /api/analytics/me/summary` returns the reader's own strongest `topInterests`, a `summary` of
 `impressions`, `clicks` and `likes`, and their 20 latest `recentRecommendations`. An impression is a card that was viewed, opened
 or liked, not one that was only served.
 
@@ -340,7 +480,10 @@ All need an admin account.
 | `GET /api/admin/jobs` | | `{ counts, jobs }`, active first, up to 100 |
 | `GET /api/admin/jobs/:id` | | `{ job }` |
 | `POST /api/admin/jobs/:id/retry` | | `{ job }`, failed jobs only |
-| `GET /api/admin/invites` | | `{ invites: [{ id, note, createdAt, expiresAt, status }] }` |
+| `GET /api/admin/status` | | Library health, below |
+| `GET /api/admin/members` | | `{ members: [{ id, email, role, createdAt }] }` |
+| `POST /api/admin/members/:id/reset-link` | | `201 { resetLink: { path, expiresAt } }`. Put the site address in front of `path` |
+| `GET /api/admin/invites` | | `{ invites: [{ id, note, createdAt, expiresAt, usedAt, status }] }` |
 | `POST /api/admin/invites` | `{ expiresInDays?, note? }` | `201 { invite: { id, code, note, expiresAt } }` |
 | `DELETE /api/admin/invites/:id` | | `{ success: true }`, unused invites only |
 | `GET /api/analytics/admin/overview` | | Totals: `funnel`, `inventory`, `collections`. No per-reader data |
@@ -351,15 +494,33 @@ first, then fetched by a job. Poll the job until `status` is `done` or `failed`:
 ```json
 { "job": {
   "id": "…", "type": "ingest_collection_category", "status": "queued", "attempts": 0,
-  "result": { "linked": 30, "skipped": 2, "exhausted": false },
+  "result": { "linked": 30, "skipped": { "stub": 2 }, "exhausted": false },
   "error": null, "nextAttemptAt": "…", "createdAt": "…", "updatedAt": "…"
 } }
 ```
 
 Adding the same category again loads the next articles in it, never duplicates.
 
-An invite `code` is shown once and stored only as a hash. It works for one registration. `expiresInDays` is 1-30, 7 by default.
+An invite `code` is shown once and stored only as a hash. It works for one registration. `expiresInDays` is 1-30, 14 by default.
 `status` is `active`, `used`, `revoked` or `expired`.
+
+### `GET /api/admin/status`
+
+```json
+{
+  "restock": {
+    "jobs": { "queued": 3, "running": 1, "failed": 0 },
+    "starterDecks": [{ "key": "starter:physics", "label": "Physics", "status": "ready", "done": 24, "total": 24, "skipped": { "stub": 5, "no_summary": 1 } }],
+    "memberDecks": { "decks": 7, "statuses": { "ready": 6, "filling": 1 }, "done": 402, "total": 431, "skipped": { "stub": 88 } }
+  },
+  "wikimedia": { "paused": false, "requestsLastMinute": 4, "requestsPerMinute": 120, "contactConfigured": true, "pausedUntil": null, "lastLimitedAt": null },
+  "backups": { "enabled": true, "lastBackupAt": "…" },
+  "memberCount": 4
+}
+```
+
+Skip reasons are `stub`, `no_summary`, `disambiguation` and `missing`. Members' own decks are one total on purpose: with a few
+members, a row per deck would hint at who reads what.
 
 ## Health
 

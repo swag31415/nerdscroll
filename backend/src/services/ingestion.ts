@@ -5,55 +5,47 @@ import {
   type ArticleDetails, type ImageLicence, type SourceKind,
 } from './wikipedia';
 
-const MIN_SUMMARY_LENGTH = 40;
-const MIN_PERCENTILE_POPULATION = 20;
+const MIN_SUMMARY_LENGTH = 80;
+const MIN_BODY_BYTES = 4_000;
+const MIN_RATED_STUB_BYTES = 8_000; // Stub ratings are often out of date, so length can overrule them.
 const VIEWS_REFRESH_DAYS = 30;
 const MAX_BATCHES_PER_STEP = 4;
 
 /** Articles that may appear in feeds. Rows with no summary wait for repair. */
-export const ELIGIBLE = `ci.is_published = 1 and ci.summary <> ''`;
+export const ELIGIBLE = `ci.is_published = 1 and ci.summary <> '' and ci.skip_reason = ''`;
 
-const STOP_WORDS = new Set([
-  'about', 'after', 'also', 'among', 'been', 'being', 'from', 'into', 'over', 'that', 'their',
-  'there', 'these', 'this', 'those', 'were', 'which', 'with', 'within', 'would', 'have', 'such',
-  'than', 'then', 'they', 'them', 'when', 'where', 'while', 'whose', 'your', 'history', 'article',
-]);
+export type SkipReason = 'missing' | 'disambiguation' | 'no_summary' | 'stub';
+export type SkipCounts = Partial<Record<SkipReason, number>>;
 
-export function extractKeywords(summary: string) {
-  const counts = new Map<string, number>();
-  for (const token of summary.toLowerCase().split(/[^\p{L}]+/u)) {
-    if (token.length >= 4 && !STOP_WORDS.has(token)) counts.set(token, (counts.get(token) || 0) + 1);
-  }
-  return [...counts.entries()]
-    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-    .slice(0, 10)
-    .map(([token]) => token);
+/** Why an article is kept out of feeds, or null when it is good enough. */
+export function skipReason(article: ArticleDetails): SkipReason | null {
+  if (article.missing) return 'missing';
+  if (article.disambiguation) return 'disambiguation';
+  if (article.summary.length < MIN_SUMMARY_LENGTH) return 'no_summary';
+  if (article.bodyBytes < MIN_BODY_BYTES || (article.grade === 'Stub' && article.bodyBytes < MIN_RATED_STUB_BYTES)) return 'stub';
+  return null;
 }
 
-function quality(article: ArticleDetails, hasImage: boolean) {
-  const flags = [
-    ...(article.summary.length < 80 ? ['thin-summary'] : []),
-    ...(hasImage ? [] : ['missing-thumbnail']),
-  ];
-  const score = Math.min(article.summary.length / 240, 1) + (hasImage ? 0.2 : 0) - flags.length * 0.15;
-  return { flags, score: Math.max(0, Math.min(score, 1)) };
+export function addSkips(total: SkipCounts, more: SkipCounts) {
+  const sum = { ...total };
+  for (const [reason, count] of Object.entries(more) as Array<[SkipReason, number]>) sum[reason] = (sum[reason] || 0) + count;
+  return sum;
 }
 
-export function isUsable(article: ArticleDetails) {
-  return !article.missing && !article.disambiguation && article.summary.length >= MIN_SUMMARY_LENGTH;
-}
+/** Orders the saved list by Wikipedia's own ratings. */
+const GRADE_SCORES: Record<string, number> = { FA: 1, FL: 1, GA: 0.8, A: 0.7, B: 0.6, C: 0.5, List: 0.4, '': 0.35, Start: 0.3, Stub: 0.1 };
 
 function saveArticle(article: ArticleDetails, licence: ImageLicence | undefined) {
   // Without a known licence there is nothing valid to credit, so no image.
   const image = licence && article.thumbnail ? licence : null;
-  const { flags, score } = quality(article, image !== null);
+  const score = GRADE_SCORES[article.grade] ?? 0;
   const now = nowIso();
   db.query(`
     insert into content_items (
       id, wikipedia_page_id, title, canonical_url, summary, thumbnail, quality_flags, quality_score,
       fetched_at, last_refreshed_at, details_checked_at, image_file, image_width, image_height,
-      image_license, image_license_url, image_artist, image_credit, image_source_url
-    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      image_license, image_license_url, image_artist, image_credit, image_source_url, grade, body_bytes, skip_reason
+    ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     on conflict (id) do update set
       title = excluded.title, canonical_url = excluded.canonical_url, summary = excluded.summary,
       thumbnail = excluded.thumbnail, quality_flags = excluded.quality_flags, quality_score = excluded.quality_score,
@@ -61,21 +53,21 @@ function saveArticle(article: ArticleDetails, licence: ImageLicence | undefined)
       image_file = excluded.image_file, image_width = excluded.image_width, image_height = excluded.image_height,
       image_license = excluded.image_license, image_license_url = excluded.image_license_url,
       image_artist = excluded.image_artist, image_credit = excluded.image_credit,
-      image_source_url = excluded.image_source_url
+      image_source_url = excluded.image_source_url, grade = excluded.grade, body_bytes = excluded.body_bytes,
+      skip_reason = excluded.skip_reason
   `).run(
     article.id, Number(article.id), article.title, article.url, article.summary, image ? article.thumbnail : '',
-    toJson(flags), score, now, now, now, image ? article.imageFile : '',
+    toJson(image ? [] : ['missing-thumbnail']), score, now, now, now, image ? article.imageFile : '',
     image ? article.thumbnailWidth : null, image ? article.thumbnailHeight : null,
     image?.license || '', image?.licenseUrl || '', image?.artist || '', image?.credit || '', image?.sourceUrl || '',
+    article.grade, article.bodyBytes, skipReason(article) || '',
   );
-  const topics = [...new Set(article.categories.map((name) => name.trim().toLowerCase()))].slice(0, 20);
+  const categories = [...new Set(article.categories)].slice(0, 20);
   db.query(`
-    insert into content_features (content_item_id, topics, keywords, recency_score, quality_score, updated_at)
-    values (?, ?, ?, 1, ?, ?)
+    insert into content_features (content_item_id, topics, quality_score, updated_at) values (?, ?, ?, ?)
     on conflict (content_item_id) do update set
-      topics = excluded.topics, keywords = excluded.keywords,
-      quality_score = excluded.quality_score, updated_at = excluded.updated_at
-  `).run(article.id, toJson(topics), toJson(extractKeywords(article.summary)), score, now);
+      topics = excluded.topics, quality_score = excluded.quality_score, updated_at = excluded.updated_at
+  `).run(article.id, toJson(categories), score, now);
 }
 
 /** Fetches articles that are not stored yet. Returns the usable ids, in order. */
@@ -84,17 +76,22 @@ async function prepareArticles(ids: string[]) {
     select ci.id from content_items ci
     where ci.id in (select value from json_each(?)) and ${ELIGIBLE} and ci.details_checked_at is not null
   `).all(toJson(ids)).map((row) => row.id));
-  const articles = (await fetchArticles(ids.filter((id) => !stored.has(id)))).filter(isUsable);
+  const fetched = await fetchArticles(ids.filter((id) => !stored.has(id)));
+  const articles = fetched.filter((article) => skipReason(article) === null);
   const licences = await fetchImageLicences(articles.map((article) => article.imageFile));
   return {
     save: () => articles.forEach((article) => saveArticle(article, licences.get(article.imageFile))),
     usable: ids.filter((id) => stored.has(id) || articles.some((article) => article.id === id)),
+    skipped: fetched.reduce<SkipCounts>((counts, article) => {
+      const reason = skipReason(article);
+      return reason ? addSkips(counts, { [reason]: 1 }) : counts;
+    }, {}),
   };
 }
 
 export interface SourceStep {
   linked: number;
-  skipped: number;
+  skipped: SkipCounts;
   total: number | null;
   exists: boolean;
   exhausted: boolean;
@@ -112,17 +109,17 @@ export async function advanceSource(input: {
   link: (id: string) => void;
   saveCursor: (cursor: string | null, exhausted: boolean) => void;
 }): Promise<SourceStep> {
-  const step: SourceStep = { linked: 0, skipped: 0, total: null, exists: true, exhausted: false };
+  const step: SourceStep = { linked: 0, skipped: {}, total: null, exists: true, exhausted: false };
   let cursor = input.cursor;
   for (let batch = 0; batch < MAX_BATCHES_PER_STEP && step.linked === 0 && !step.exhausted; batch += 1) {
     const page = await fetchSourceBatch(input.kind, input.value, cursor);
     const ids = page.ids.filter((id) => !input.isLinked(id));
-    const { save, usable } = await prepareArticles(ids);
+    const { save, usable, skipped } = await prepareArticles(ids);
     cursor = page.nextCursor;
     step.total ??= page.total;
     step.exists = page.exists;
     step.exhausted = cursor === null;
-    step.skipped += ids.length - usable.length;
+    step.skipped = addSkips(step.skipped, skipped);
     db.transaction(() => {
       save();
       for (const id of usable) input.link(id);
@@ -133,13 +130,23 @@ export async function advanceSource(input: {
   return step;
 }
 
-export async function ingestArticle(id: string, link: () => void) {
-  const { save, usable } = await prepareArticles([id]);
-  if (usable.length === 0) return false;
+export async function ingestArticle(id: string, link: () => void): Promise<SkipCounts | null> {
+  const { save, usable, skipped } = await prepareArticles([id]);
+  if (usable.length === 0) return skipped;
   db.transaction(() => {
     save();
     link();
   })();
+  return null;
+}
+
+/** Stores one article a reader opened by name. It need not be good enough for feeds. */
+export async function storeArticle(id: string) {
+  if (db.query('select 1 from content_items where id = ? and details_checked_at is not null').get(id)) return true;
+  const [article] = await fetchArticles([id], true);
+  if (!article || article.missing || !article.summary) return false;
+  const licences = await fetchImageLicences([article.imageFile], true);
+  db.transaction(() => saveArticle(article, licences.get(article.imageFile)))();
   return true;
 }
 
@@ -167,13 +174,13 @@ export async function refreshArticles() {
   const ids = dueForRefresh();
   if (ids.length === 0) return { again: false, result: { refreshed: 0 } };
   const articles = await fetchArticles(ids);
-  const licences = await fetchImageLicences(articles.filter(isUsable).map((article) => article.imageFile));
+  const licences = await fetchImageLicences(articles.filter((article) => !article.missing && article.summary).map((article) => article.imageFile));
   const byId = new Map(articles.map((article) => [article.id, article]));
   let refreshed = 0;
   db.transaction(() => {
     for (const id of ids) {
       const article = byId.get(id);
-      if (article && isUsable(article)) {
+      if (article && !article.missing && article.summary) {
         saveArticle(article, licences.get(article.imageFile));
         refreshed += 1;
         continue;
@@ -201,27 +208,6 @@ export function viewsAreDue() {
   return dueForViews().length > 0;
 }
 
-/**
- * Percentile rank (0-100, ties share the midpoint) of 30-day reader views among
- * feed-eligible articles in this library that have view data. It is not a rank
- * across all of Wikipedia. Articles without data, and libraries with fewer than
- * 20 counted articles, get null.
- */
-export function recomputePercentiles() {
-  db.transaction(() => {
-    db.run('update content_items set popularity_percentile = null where popularity_percentile is not null');
-    db.run(`
-      update content_items set popularity_percentile = round(100.0 * (ranked.below + ranked.ties / 2.0) / ranked.total, 2)
-      from (
-        select ci.id, rank() over (order by ci.monthly_views) - 1 as below,
-          count(*) over (partition by ci.monthly_views) as ties, count(*) over () as total
-        from content_items ci where ${ELIGIBLE} and ci.monthly_views is not null
-      ) ranked
-      where ranked.id = content_items.id and ranked.total >= ${MIN_PERCENTILE_POPULATION}
-    `);
-  })();
-}
-
 export async function refreshViews() {
   const ids = dueForViews();
   if (ids.length > 0) {
@@ -233,6 +219,5 @@ export async function refreshViews() {
       }
     })();
   }
-  recomputePercentiles();
   return { again: viewsAreDue(), result: { checked: ids.length } };
 }

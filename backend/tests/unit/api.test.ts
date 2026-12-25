@@ -7,17 +7,17 @@ import { wikimedia } from '../setup';
 beforeEach(resetDatabase);
 
 describe('access and input', () => {
-  const PUBLIC = new Set(['/api/health', '/api/me', '/api/auth/registration', '/api/auth/register', '/api/auth/login', '/api/auth/logout']);
+  const PUBLIC = new Set(['/api/health', '/api/me', '/api/auth/registration', '/api/auth/register', '/api/auth/login', '/api/auth/logout', '/api/auth/reset']);
   const routes = [...new Map(app.routes
     .filter((route) => route.path.startsWith('/api/') && !route.path.includes('*') && route.method !== 'ALL')
     .map((route) => [`${route.method} ${route.path}`, route])).values()];
 
   test('every non-public route needs a session, and admin routes need an admin', async () => {
     const { cookie } = await reader('a@example.com');
-    const checked = routes.filter((route) => !PUBLIC.has(route.path));
-    expect(checked.length).toBeGreaterThan(25);
+    const checked = routes.filter((route) => !PUBLIC.has(route.path) || (route.path === '/api/me' && route.method !== 'GET'));
+    expect(checked.length).toBeGreaterThan(50);
     for (const { method, path } of checked) {
-      const body = method === 'GET' || method === 'DELETE' ? undefined : {};
+      const body = method === 'GET' ? undefined : {};
       const url = path.replace(':id', 'x');
       expect([url, (await call(url, { method, body })).status]).toEqual([url, 401]);
       if (path.includes('/admin/')) expect([url, (await call(url, { method, body, cookie })).status]).toEqual([url, 403]);
@@ -26,12 +26,12 @@ describe('access and input', () => {
 
   test('malformed input is always a 4xx', async () => {
     const { cookie } = await adminCookie();
-    const writes = routes.filter((route) => ['POST', 'PUT', 'PATCH'].includes(route.method) && route.path !== '/api/auth/logout');
-    const bodies = ['{', '[]', 'null', '"x"', '{"email":{},"password":[],"name":{},"topics":[{}],"topic":{},"events":[null],"active":"yes","surprise":"1","seedType":1,"expiresInDays":"x","reason":{}}'];
+    const writes = routes.filter((route) => ['POST', 'PUT', 'PATCH'].includes(route.method) && !/logout|sign-out/.test(route.path));
+    const bodies = ['{', '[]', 'null', '"x"', '{"email":{},"password":[],"name":{},"topics":[{}],"topic":{},"events":[null],"active":"yes","wildRate":"1","key":7,"weight":"x","adjust":"x","label":{},"days":"x","articleIds":[1],"token":1,"newPassword":2,"currentPassword":[],"seedType":1,"expiresInDays":"x","reason":{}}'];
     for (const { method, path } of writes) {
       for (const body of bodies) {
         const { status } = await call(path.replace(':id', 'x'), { method, body, cookie });
-        expect([path, body, status >= 400 && status < 500]).toEqual([path, body, !/like|save|\/retry/.test(path) || status !== 200]);
+        expect([path, body, status >= 400 && status < 500]).toEqual([path, body, !/like|save$|\/retry/.test(path) || status !== 200]);
       }
     }
     expect((await call('/api/auth/login', { method: 'POST', body: 'x', headers: { 'content-type': 'text/plain' } })).status).toBe(415);
@@ -99,7 +99,7 @@ describe('collections', () => {
     const { cookie: readerCookie } = await reader('a@example.com');
     const { items } = (await call('/api/feed?count=5', { cookie: readerCookie })).json;
     expect(items).toHaveLength(5);
-    expect(items[0]).toMatchObject({ collections: ['Law'], why: { pick: 'library', topics: [] } });
+    expect(items[0]).toMatchObject({ collections: ['Law'], why: { deal: { kind: 'library', deck: null } } });
     await call(`/api/admin/collections/${collection.id}/publish`, { cookie, body: { active: false } });
     expect((await call('/api/feed', { cookie: readerCookie })).json.items).toHaveLength(0);
   });
@@ -124,7 +124,7 @@ test('analytics: readers see their own activity, admins see totals only', async 
 
   const own = (await call('/api/analytics/me/summary', { cookie: a.cookie })).json;
   expect(own.summary).toEqual({ impressions: 1, clicks: 1, likes: 0 });
-  expect(own.recentRecommendations[0]).toMatchObject({ title: item.title, clicked: true, explanation: { pick: 'topic', matchedTopics: ['black holes'] } });
+  expect(own.recentRecommendations[0]).toMatchObject({ title: item.title, clicked: true, explanation: { kind: 'deck', deck: 'black holes' } });
   expect((await call('/api/analytics/me/summary', { cookie: b.cookie })).json.summary.impressions).toBe(0);
 
   const login = await call('/api/auth/login', { body: { email: 'admin@example.com', password: 'correct-horse' } });

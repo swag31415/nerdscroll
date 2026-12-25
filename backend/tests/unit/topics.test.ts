@@ -2,8 +2,9 @@ import { beforeEach, describe, expect, test } from 'bun:test';
 import { claimForTest, crashForTest } from './jobControls';
 import { STARTER_TOPICS } from '../../src/services/starterTopics';
 import { recoverJobs, runNextJob } from '../../src/services/jobs';
-import { recomputePercentiles, refreshArticles, refreshViews } from '../../src/services/ingestion';
+import { refreshArticles, refreshViews } from '../../src/services/ingestion';
 import { tick } from '../../src/services/maintenance';
+import { popularityPercentile, VIEW_THRESHOLDS } from '../../src/services/popularity';
 import { parseTopic, seedStarterTopics } from '../../src/services/topics';
 import { db } from '../../src/utils/db';
 import { adminCookie, call, drainJobs, reader, resetDatabase, scalar } from '../helpers';
@@ -46,8 +47,8 @@ describe('choosing topics', () => {
     await drainJobs();
     const done = (await call('/api/feed/status', { cookie })).json;
     expect(done).toMatchObject({ filling: false, topics: [{ status: 'ready' }] });
-    // 60 pages, minus those whose summary is empty.
-    const usable = [...Array(45).keys()].map((n) => 900_001 + n).concat([...Array(15).keys()].map((n) => 901_001 + n)).filter((id) => id % 13 !== 0);
+    // 60 pages, minus those with no summary and the stubs.
+    const usable = [...Array(45).keys()].map((n) => 900_001 + n).concat([...Array(15).keys()].map((n) => 901_001 + n)).filter((id) => id % 13 !== 0 && id % 19 !== 0);
     expect(done.topics[0].articleCount).toBe(usable.length);
     expect(scalar(`select count(*) from content_items where summary = ''`)).toBe(0);
   });
@@ -178,22 +179,28 @@ describe('repair and popularity', () => {
     expect(scalar('select is_published from content_items where id = 99000001')).toBe(0);
   });
 
-  test('percentiles rank known view counts in this library only', async () => {
-    const insert = db.query(`
-      insert into content_items (id, wikipedia_page_id, title, canonical_url, summary, monthly_views, views_checked_at)
-      values (?, ?, 't', 'u', ?, ?, '2999')
-    `);
-    for (let n = 1; n <= 19; n += 1) insert.run(String(n), n, 's', n <= 2 ? 5 : n * 10);
-    insert.run('500', 500, 's', null);
-    insert.run('501', 501, '', 1);
-    recomputePercentiles();
-    expect(scalar('select count(popularity_percentile) from content_items')).toBe(0); // Too few to rank.
-    insert.run('20', 20, 's', 200);
-    recomputePercentiles();
-    expect(scalar('select popularity_percentile from content_items where id = 1')).toBe(5); // Two tied at the bottom of 20.
-    expect(scalar('select popularity_percentile from content_items where id = 20')).toBe(97.5);
-    expect(scalar('select popularity_percentile from content_items where id = 500')).toBeNull();
-    expect(scalar('select popularity_percentile from content_items where id = 501')).toBeNull();
+  test('percentiles compare with all of Wikipedia, and unknown stays unknown', () => {
+    expect(VIEW_THRESHOLDS).toHaveLength(99);
+    expect([...VIEW_THRESHOLDS].sort((a, b) => a - b)).toEqual([...VIEW_THRESHOLDS]);
+    expect(popularityPercentile(0)).toBe(0);
+    expect(popularityPercentile(10_000_000)).toBe(99);
+    expect(popularityPercentile(VIEW_THRESHOLDS[49] + 1)).toBeGreaterThanOrEqual(50);
+    expect(popularityPercentile(null)).toBeNull();
+  });
+
+  test('stubs stay out of feeds, and old rows that prove to be stubs leave them', async () => {
+    db.run(`insert into content_items (id, wikipedia_page_id, title, canonical_url, summary) values ('190', 190, 'Old stub', 'u', 's')`);
+    await refreshArticles();
+    expect(db.query('select skip_reason, grade, body_bytes from content_items').get()).toEqual({ skip_reason: 'stub', grade: 'Stub', body_bytes: 900 });
+
+    const { cookie } = await reader('a@example.com');
+    await call('/api/preferences/topics', { method: 'PUT', cookie, body: { topics: ['Category:Roman law'] } });
+    await drainJobs();
+    const linked = (db.query('select content_item_id as id from topic_articles').all() as any[]).map((row) => Number(row.id));
+    expect(linked.some((id) => id % 19 === 0)).toBe(false);
+    const skipped = JSON.parse(scalar(`select skipped from topics where key = 'category:Roman law'`));
+    expect(skipped.stub).toBeGreaterThan(0);
+    expect(skipped.no_summary).toBeGreaterThan(0);
   });
 
   test('maintenance queues due work once and rests after repeated failure', () => {

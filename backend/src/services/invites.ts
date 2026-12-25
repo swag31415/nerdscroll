@@ -18,8 +18,8 @@ export function createInvite(createdBy: string, expiresInDays: number, note: str
 }
 
 export function listInvites() {
-  return db.query<{ id: string; note: string; createdAt: string; expiresAt: string; status: string }, [string]>(`
-    select id, note, created_at as createdAt, expires_at as expiresAt,
+  return db.query<{ id: string; note: string; createdAt: string; expiresAt: string; usedAt: string | null; status: string }, [string]>(`
+    select id, note, created_at as createdAt, expires_at as expiresAt, used_at as usedAt,
       case when used_at is not null then 'used' when revoked_at is not null then 'revoked'
         when expires_at <= ? then 'expired' else 'active' end as status
     from invites order by created_at desc limit 200

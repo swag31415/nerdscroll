@@ -1,14 +1,14 @@
 import { env } from '../config';
 import { db, nowIso, toIsoTimestamp, toJson } from '../utils/db';
-import { ApiError, invalid } from '../utils/http';
+import { invalid } from '../utils/http';
 import { cached } from '../utils/redis';
 import { logger } from '../utils/logger';
-import { advanceSource, ELIGIBLE } from './ingestion';
-import { enqueueJob, latestJob, PRIORITY, registerJob } from './jobs';
+import { addSkips, advanceSource, ELIGIBLE, type SkipCounts } from './ingestion';
+import { enqueueJob, latestJob, PRIORITY, registerJob, type Job } from './jobs';
 import { STARTER_TOPICS } from './starterTopics';
 import { suggestTopics, plainSearch, UpstreamError, type SourceKind, type UpstreamSuggestions } from './wikipedia';
 
-const REFILL_STEP = 40;
+const STARTER_STEP = 20;
 const RETRY_FAILED_AFTER_MS = 3_600_000;
 const RECHECK_EXHAUSTED_DAYS = 30;
 
@@ -24,6 +24,7 @@ export interface Topic {
   exhausted_at: string | null;
   target_count: number;
   article_total: number | null;
+  skipped: string;
 }
 
 type TopicReference = Pick<Topic, 'key' | 'label' | 'kind' | 'value'>;
@@ -62,7 +63,7 @@ export function parseTopic(input: unknown): TopicReference {
   return { key: `search:${name.toLowerCase()}`, label: name, kind: 'search', value: name };
 }
 
-function findOrCreateTopic(reference: TopicReference) {
+export function findOrCreateTopic(reference: TopicReference) {
   db.query(`
     insert into topics (id, key, label, kind, value) values (?, ?, ?, ?, ?) on conflict (key) do nothing
   `).run(crypto.randomUUID(), reference.key, reference.label, reference.kind, reference.value);
@@ -75,7 +76,7 @@ function topicJobKey(topicId: string) {
   return `topic:${topicId}`;
 }
 
-function linkedCount(topicId: string) {
+export function linkedCount(topicId: string) {
   return db.query<{ n: number }, [string]>(`
     select count(*) as n from topic_articles ta join content_items ci on ci.id = ta.content_item_id
     where ta.topic_id = ? and ${ELIGIBLE}
@@ -83,14 +84,22 @@ function linkedCount(topicId: string) {
 }
 
 /** Queues ingestion until the topic holds `target` articles. */
-function requestArticles(topic: Topic, target: number, priority: number) {
+export function requestArticles(topic: Topic, target: number, priority: number) {
   if (topic.exhausted_at && topic.exhausted_at > toIsoTimestamp(new Date(Date.now() - RECHECK_EXHAUSTED_DAYS * 86_400_000))) return;
   db.query('update topics set target_count = max(target_count, ?), exhausted_at = null where id = ?').run(target, topic.id);
   if (linkedCount(topic.id) >= target) return;
   enqueueJob('ingest_topic', topicJobKey(topic.id), { topicId: topic.id }, priority);
 }
 
-registerJob('ingest_topic', async ({ topicId }: { topicId: string }, previous: { linked?: number; skipped?: number }) => {
+/** Like requestArticles, but leaves busy topics alone and rests failed ones for an hour. */
+export function topUp(topic: Topic, target: number, priority: number) {
+  const job = latestJob(topicJobKey(topic.id));
+  if (job?.status === 'queued' || job?.status === 'running') return;
+  if (job?.status === 'failed' && Date.parse(job.updated_at) > Date.now() - RETRY_FAILED_AFTER_MS) return;
+  requestArticles(topic, target, priority);
+}
+
+registerJob('ingest_topic', async ({ topicId }: { topicId: string }, previous: { linked?: number; skipped?: SkipCounts }) => {
   const topic = db.query<Topic, [string]>('select * from topics where id = ?').get(topicId);
   const wanted = topic && (topic.starter === 1 || db.query('select 1 from user_topics where topic_id = ? limit 1').get(topicId));
   if (!wanted) return { result: { ...previous, abandoned: true } };
@@ -105,14 +114,15 @@ registerJob('ingest_topic', async ({ topicId }: { topicId: string }, previous: {
       update topics set cursor = ?, exhausted_at = ? where id = ?
     `).run(cursor, exhausted ? nowIso() : null, topicId),
   });
-  if (step.total !== null) db.query('update topics set article_total = ? where id = ?').run(step.total, topicId);
+  db.query('update topics set article_total = coalesce(?, article_total), skipped = ? where id = ?')
+    .run(step.total, toJson(addSkips(JSON.parse(topic.skipped), step.skipped)), topicId);
 
   const { target_count: target } = db.query<{ target_count: number }, [string]>('select target_count from topics where id = ?').get(topicId)!;
   return {
     again: !step.exhausted && linkedCount(topicId) < target,
     result: {
       linked: (previous.linked || 0) + step.linked,
-      skipped: (previous.skipped || 0) + step.skipped,
+      skipped: addSkips(previous.skipped || {}, step.skipped),
       exists: step.exists,
     },
   };
@@ -135,137 +145,22 @@ export function seedStarterTopics() {
   }
 }
 
-// --- Reader topics --------------------------------------------------------------------
-
-/** Explicit choice counts as 1; feedback moves it between 0.2 and 2. */
-export function topicWeight(learned: number) {
-  return Math.max(0.2, Math.min(2, 1 + learned * 0.1));
-}
-
-export function ensureProfile(userId: string) {
-  db.query('insert into user_profiles (user_id) values (?) on conflict (user_id) do nothing').run(userId);
-}
-
-type UserTopicRow = Topic & { learned: number };
-
-function userTopicRows(userId: string) {
-  return db.query<UserTopicRow, [string]>(`
-    select t.*, ut.learned from user_topics ut join topics t on t.id = ut.topic_id
-    where ut.user_id = ? order by ut.rowid
-  `).all(userId);
-}
-
-export function getUserTopics(userId: string) {
-  return userTopicRows(userId).map((topic) => ({
-    id: topic.id, key: topic.key, label: topic.label, weight: topicWeight(topic.learned),
-  }));
-}
-
 export type TopicStatus = 'queued' | 'filling' | 'retrying' | 'ready' | 'empty' | 'failed';
 
-export function describeUserTopics(userId: string) {
-  return userTopicRows(userId).map((topic) => {
-    const articleCount = linkedCount(topic.id);
-    const job = latestJob(topicJobKey(topic.id));
-    const isActive = job?.status === 'queued' || job?.status === 'running';
-    let status: TopicStatus = 'ready';
-    if (isActive && job.last_error) status = 'retrying';
-    else if (isActive) status = job.status === 'running' || articleCount > 0 ? 'filling' : 'queued';
-    else if (articleCount === 0) status = job?.status === 'failed' ? 'failed' : 'empty';
-    return {
-      id: topic.id,
-      key: topic.key,
-      label: topic.label,
-      starter: topic.starter === 1,
-      weight: topicWeight(topic.learned),
-      status,
-      articleCount,
-      targetCount: isActive ? topic.target_count : articleCount,
-      nextAttemptAt: status === 'retrying' ? job!.run_at : null,
-    };
-  });
+export function restockStatus(topicId: string, articleCount: number): { status: TopicStatus; isActive: boolean; job: Job | null } {
+  const job = latestJob(topicJobKey(topicId));
+  const isActive = job?.status === 'queued' || job?.status === 'running';
+  let status: TopicStatus = 'ready';
+  if (isActive && job!.last_error) status = 'retrying';
+  else if (isActive) status = job!.status === 'running' || articleCount > 0 ? 'filling' : 'queued';
+  else if (articleCount === 0) status = job?.status === 'failed' ? 'failed' : 'empty';
+  return { status, isActive, job };
 }
 
-export function fillingStatus(userId: string) {
-  const topics = describeUserTopics(userId);
-  return {
-    filling: topics.some((topic) => ['queued', 'filling', 'retrying'].includes(topic.status)),
-    topics,
-  };
-}
-
-function syncProfile(userId: string) {
-  const labels = toJson(userTopicRows(userId).map((topic) => topic.label));
-  db.query(`
-    insert into user_profiles (user_id, onboarding_topics, explicit_interests, updated_at) values (?, ?, ?, ?)
-    on conflict (user_id) do update set
-      onboarding_topics = excluded.onboarding_topics, explicit_interests = excluded.explicit_interests,
-      updated_at = excluded.updated_at
-  `).run(userId, labels, labels, nowIso());
-}
-
-/** Replaces the reader's topics, keeping what was learned about the ones that stay. */
-export function setUserTopics(userId: string, inputs: unknown, min: number, max: number) {
-  if (!Array.isArray(inputs) || inputs.length > 100) throw invalid(`topics must be an array of ${min}-${max} topics`);
-  const references = [...new Map(inputs.map(parseTopic).map((topic) => [topic.key, topic])).values()];
-  if (references.length < min || references.length > max) throw invalid(`Choose ${min}-${max} different topics`);
-
-  db.transaction(() => {
-    const topics = references.map(findOrCreateTopic);
-    db.query(`
-      delete from user_topics where user_id = ? and topic_id not in (select value from json_each(?))
-    `).run(userId, toJson(topics.map((topic) => topic.id)));
-    for (const topic of topics) {
-      db.query('insert into user_topics (user_id, topic_id) values (?, ?) on conflict do nothing').run(userId, topic.id);
-      requestArticles(topic, env.topicInitialArticles, PRIORITY.reader);
-    }
-    syncProfile(userId);
-  })();
-}
-
-export function addUserTopic(userId: string, input: unknown, max: number) {
-  const current = userTopicRows(userId).map((topic) => topic.key);
-  const reference = parseTopic(input);
-  if (!current.includes(reference.key) && current.length >= max) {
-    throw new ApiError(409, 'TOPIC_LIMIT', `You can follow at most ${max} topics`);
-  }
-  db.transaction(() => {
-    const topic = findOrCreateTopic(reference);
-    db.query('insert into user_topics (user_id, topic_id) values (?, ?) on conflict do nothing').run(userId, topic.id);
-    requestArticles(topic, env.topicInitialArticles, PRIORITY.reader);
-    syncProfile(userId);
-  })();
-}
-
-export function removeUserTopic(userId: string, topicId: string) {
-  return db.transaction(() => {
-    const removed = db.query('delete from user_topics where user_id = ? and topic_id = ?').run(userId, topicId).changes > 0;
-    if (removed) syncProfile(userId);
-    return removed;
-  })();
-}
-
-/** Tops up this reader's topics that are running out of articles for this feed session. */
-export function refillUserTopics(userId: string, sessionId: string, lowWater: number) {
-  const rows = db.query<Topic & { fresh: number; held: number }, [string, string, string]>(`
-    select t.*,
-      count(ci.id) as held,
-      count(ci.id) filter (where s.content_item_id is null and i.content_item_id is null) as fresh
-    from user_topics ut
-    join topics t on t.id = ut.topic_id
-    left join topic_articles ta on ta.topic_id = t.id
-    left join content_items ci on ci.id = ta.content_item_id and ${ELIGIBLE}
-    left join user_article_states s on s.content_item_id = ci.id and s.user_id = ?
-    left join feed_session_items i on i.content_item_id = ci.id and i.session_id = ?
-    where ut.user_id = ?
-    group by t.id
-  `).all(userId, sessionId, userId);
-  for (const row of rows) {
-    if (row.fresh >= lowWater) continue;
-    const job = latestJob(topicJobKey(row.id));
-    if (job?.status === 'queued' || job?.status === 'running') continue;
-    if (job?.status === 'failed' && Date.parse(job.updated_at) > Date.now() - RETRY_FAILED_AFTER_MS) continue;
-    requestArticles(row, Math.max(row.held + REFILL_STEP, env.topicInitialArticles), PRIORITY.refill);
+/** Restocks every starter deck alike, so the refill does not show whose reading caused it. */
+export function topUpStarterTopics() {
+  for (const topic of db.query<Topic, []>('select * from topics where starter = 1').all()) {
+    topUp(topic, linkedCount(topic.id) + STARTER_STEP, PRIORITY.starter);
   }
 }
 

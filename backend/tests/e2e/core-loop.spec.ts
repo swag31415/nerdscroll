@@ -8,7 +8,9 @@ test('register, pick topics, scroll three pages, save, dismiss, why', async ({ p
   page.on('pageerror', (error) => errors.push(error.message));
   // A blocked image or script shows up here as a Content Security Policy error.
   page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.route('https://thumb.wikimedia.org/**', (route) => route.fulfill({ contentType: 'image/png', body: PIXEL }));
+  for (const host of ['thumb.wikimedia.org', 'wikimedia.org']) {
+    await page.route(`https://${host}/**`, (route) => route.fulfill({ contentType: 'image/png', body: PIXEL }));
+  }
   const listed = async (path: string): Promise<string[]> => (
     (await (await page.request.get(path)).json()).items.map((item: Item) => item.id)
   );
@@ -43,8 +45,8 @@ test('register, pick topics, scroll three pages, save, dismiss, why', async ({ p
   await card.scrollIntoViewIfNeeded();
   await card.locator('summary').click();
   const parts = await card.locator('.why li').allTextContents();
-  const total = parts.reduce((sum, part) => sum + Number(part.split('=')[1]), 0);
-  await expect(card.locator('.score-pill')).toHaveText(`${Math.round(total * 100)} score`);
+  const total = parts.reduce((sum, part) => sum + Number(/([+-]?\d+)$/.exec(part)![1]), 0);
+  await expect(card.locator('.score-pill')).toHaveText(`${total} points`);
 
   // A card on screen for a second counts as viewed.
   await expect.poll(() => listed('/api/me/history?count=30')).toContain(ids[0]);
@@ -57,19 +59,42 @@ test('register, pick topics, scroll three pages, save, dismiss, why', async ({ p
   await dismissed.getByRole('button', { name: 'Not for me' }).click();
   await expect(dismissed).toHaveCount(0);
 
-  // A new feed drops the viewed and dismissed cards and brings unread ones back.
-  const viewed = new Set(await listed('/api/me/history?count=30'));
-  const unread = ids.slice(2).filter((id) => !viewed.has(id));
-  expect(unread.length).toBeGreaterThan(0);
+  // A new feed drops the viewed and dismissed cards.
   const fresh = await listed('/api/feed?count=30');
+  expect(fresh.length).toBeGreaterThan(0);
   expect(fresh).not.toContain(ids[0]);
   expect(fresh).not.toContain(ids[1]);
-  expect(fresh.some((id) => unread.includes(id))).toBe(true);
+
+  // The in-app reader's HTML is safe under the page's own security policy.
+  const formula = await page.evaluate(async (id) => {
+    const { sections } = await (await fetch(`/api/articles/${id}/reader`)).json();
+    const box = document.createElement('div');
+    box.innerHTML = sections.map((section: { html: string }) => section.html).join('');
+    document.body.append(box);
+    const loaded = await Promise.all(Array.from(box.querySelectorAll('img')).map((image) => {
+      image.loading = 'eager';
+      return image.decode().then(() => image.className || 'picture');
+    }));
+    box.remove();
+    return loaded;
+  }, ids[0]);
+  expect(formula).toContain('formula');
 
   await page.reload();
   await expect(cards.first()).toBeVisible();
   await page.goto('/analytics.html');
   await expect(page.locator('#recent-recommendations .table-row').first()).toBeVisible();
+
+  // A reset link opens the new-password form.
+  await page.context().clearCookies();
+  await page.goto('/#reset=not-a-real-token');
+  await page.reload();
+  await page.locator('#reset-password').fill('another-password');
+  const refused = page.waitForResponse('**/api/auth/reset');
+  await page.getByRole('button', { name: 'Set password' }).click();
+  expect((await refused).status()).toBe(403);
+  await expect(page.locator('#auth-error')).toContainText('not valid any more');
+  errors.splice(0, errors.length, ...errors.filter((text) => !text.includes('403')));
 
   expect(await page.evaluate(() => (window as unknown as { __xss?: number }).__xss)).toBeUndefined();
   expect(errors).toEqual([]);
