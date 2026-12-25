@@ -13,7 +13,7 @@ export const limitBody = bodyLimit({
 export const headers = secureHeaders({
   contentSecurityPolicy: {
     defaultSrc: ["'self'"],
-    imgSrc: ["'self'", 'data:', 'https://upload.wikimedia.org'],
+    imgSrc: ["'self'", 'data:', 'https://*.wikimedia.org'], // Thumbnails come from more than one host.
     styleSrc: ["'self'", "'unsafe-inline'"],
     objectSrc: ["'none'"],
     baseUri: ["'none'"],

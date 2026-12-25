@@ -60,7 +60,7 @@ export function startFakeWikimedia(port = 0) {
       }
       if (props.includes('pageimages') && !SPARSE.noImage(id)) {
         result.pageimage = `Picture_${id}.png`;
-        result.thumbnail = { source: `https://upload.wikimedia.org/fixture/${id}.png`, width: 500, height: 300 };
+        result.thumbnail = { source: `https://thumb.wikimedia.org/fixture/${id}.png`, width: 500, height: 300 };
       }
       if (props.includes('pageviews')) {
         result.pageviews = Object.fromEntries(range(1, 30).map((day) => [`2026-11-${String(day).padStart(2, '0')}`, SPARSE.noViews(id) ? null : id % 97]));

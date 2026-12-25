@@ -6,7 +6,9 @@ type Item = { id: string };
 test('register, pick topics, scroll three pages, save, dismiss, why', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  await page.route('https://upload.wikimedia.org/**', (route) => route.fulfill({ contentType: 'image/png', body: PIXEL }));
+  // A blocked image or script shows up here as a Content Security Policy error.
+  page.on('console', (message) => { if (message.type() === 'error') errors.push(message.text()); });
+  await page.route('https://thumb.wikimedia.org/**', (route) => route.fulfill({ contentType: 'image/png', body: PIXEL }));
   const listed = async (path: string): Promise<string[]> => (
     (await (await page.request.get(path)).json()).items.map((item: Item) => item.id)
   );
@@ -32,6 +34,7 @@ test('register, pick topics, scroll three pages, save, dismiss, why', async ({ p
     await cards.last().scrollIntoViewIfNeeded();
     await expect.poll(() => cards.count()).toBeGreaterThanOrEqual(pages * 10);
   }
+  await expect.poll(() => page.locator('.article-thumb').first().evaluate((image) => (image as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
   const ids = await cards.evaluateAll((nodes) => nodes.map((node) => (node as HTMLElement).dataset.articleId!));
   expect(new Set(ids).size).toBe(ids.length);
 
