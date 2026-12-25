@@ -238,7 +238,8 @@ export async function runImport(options: ImportOptions) {
 
   try {
     target = openDatabase(tmpPath);
-    applySchema(target);
+    // The snapshot has v1 columns. The app migrates the file on its next start.
+    applySchema(target, 1);
     const tmp = target;
 
     const converted = new Map<string, StoredRow[]>();

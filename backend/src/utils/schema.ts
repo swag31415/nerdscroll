@@ -123,22 +123,244 @@ const migrations: string[][] = [
     `create index idx_seed_collection_items_collection on seed_collection_items(collection_id, created_at desc)`,
     `create index idx_seed_collection_items_content_item on seed_collection_items(content_item_id)`,
   ],
+  // v2: topics that fetch, background jobs, stable feed sessions, reader state,
+  // image attribution, pageviews, invites and login protection.
+  [
+    `alter table content_items add column image_file text not null default ''`,
+    `alter table content_items add column image_width integer`,
+    `alter table content_items add column image_height integer`,
+    `alter table content_items add column image_license text not null default ''`,
+    `alter table content_items add column image_license_url text not null default ''`,
+    `alter table content_items add column image_artist text not null default ''`,
+    `alter table content_items add column image_credit text not null default ''`,
+    `alter table content_items add column image_source_url text not null default ''`,
+    // Null means "not yet verified by the v2 ingester"; startup repairs those rows.
+    `alter table content_items add column details_checked_at text`,
+    `alter table content_items add column monthly_views integer`,
+    `alter table content_items add column views_checked_at text`,
+    `alter table content_items add column popularity_percentile real`,
+    `alter table user_profiles add column surprise real not null default 0.15 check (surprise between 0 and 1)`,
+
+    `
+    create table topics (
+      id text primary key,
+      key text not null unique,
+      label text not null,
+      kind text not null check (kind in ('category', 'search', 'articletopic')),
+      value text not null,
+      group_name text not null default '',
+      starter integer not null default 0 check (starter in (0, 1)),
+      cursor text,
+      exhausted_at text,
+      target_count integer not null default 0,
+      article_total integer,
+      created_at text not null default ${NOW}
+    ) strict
+    `,
+    `
+    create table user_topics (
+      user_id text not null references users(id) on delete cascade,
+      topic_id text not null references topics(id) on delete cascade,
+      learned real not null default 0,
+      created_at text not null default ${NOW},
+      primary key (user_id, topic_id)
+    ) strict
+    `,
+    `
+    create table topic_articles (
+      topic_id text not null references topics(id) on delete cascade,
+      content_item_id text not null references content_items(id) on delete cascade,
+      added_at text not null default ${NOW},
+      primary key (topic_id, content_item_id)
+    ) strict
+    `,
+    `create index idx_topic_articles_content_item on topic_articles(content_item_id)`,
+    `
+    create table user_article_states (
+      user_id text not null references users(id) on delete cascade,
+      content_item_id text not null references content_items(id) on delete cascade,
+      first_viewed_at text,
+      last_viewed_at text,
+      opened_at text,
+      liked_at text,
+      saved_at text,
+      dismissed_at text,
+      dismiss_reason text not null default '',
+      visible_ms integer not null default 0,
+      -- The preference signal already added to this reader's weights.
+      applied_signal real not null default 0,
+      primary key (user_id, content_item_id)
+    ) strict
+    `,
+    `create index idx_article_states_saved on user_article_states(user_id, saved_at desc) where saved_at is not null`,
+    `create index idx_article_states_viewed on user_article_states(user_id, last_viewed_at desc) where last_viewed_at is not null`,
+    `
+    create table feed_sessions (
+      id text primary key,
+      user_id text not null references users(id) on delete cascade,
+      created_at text not null default ${NOW},
+      last_used_at text not null default ${NOW}
+    ) strict
+    `,
+    `create index idx_feed_sessions_user on feed_sessions(user_id, last_used_at desc)`,
+    `
+    create table feed_session_items (
+      session_id text not null references feed_sessions(id) on delete cascade,
+      position integer not null,
+      content_item_id text not null references content_items(id) on delete cascade,
+      score real not null,
+      why text not null check (json_valid(why)),
+      created_at text not null default ${NOW},
+      primary key (session_id, position),
+      unique (session_id, content_item_id)
+    ) strict
+    `,
+    `create index idx_feed_session_items_content on feed_session_items(content_item_id)`,
+    `
+    create table jobs (
+      id text primary key,
+      type text not null,
+      dedupe_key text not null,
+      payload text not null default '{}' check (json_valid(payload)),
+      result text not null default '{}' check (json_valid(result)),
+      priority integer not null default 0,
+      status text not null default 'queued' check (status in ('queued', 'running', 'done', 'failed')),
+      attempts integer not null default 0,
+      run_at text not null default ${NOW},
+      last_error text not null default '',
+      created_at text not null default ${NOW},
+      updated_at text not null default ${NOW}
+    ) strict
+    `,
+    `create unique index idx_jobs_active_dedupe on jobs(dedupe_key) where status in ('queued', 'running')`,
+    `create index idx_jobs_ready on jobs(status, priority desc, run_at)`,
+    `create index idx_jobs_dedupe on jobs(dedupe_key, updated_at desc)`,
+    `
+    create table collection_sources (
+      collection_id text not null references seed_collections(id) on delete cascade,
+      category text not null,
+      cursor text,
+      exhausted_at text,
+      created_by text not null references users(id),
+      created_at text not null default ${NOW},
+      primary key (collection_id, category)
+    ) strict
+    `,
+    `
+    create table invites (
+      id text primary key,
+      code_hash text not null unique,
+      note text not null default '',
+      created_by text not null references users(id) on delete cascade,
+      created_at text not null default ${NOW},
+      expires_at text not null,
+      used_at text,
+      used_by text references users(id) on delete set null,
+      revoked_at text
+    ) strict
+    `,
+    `
+    create table trusted_devices (
+      token_hash text primary key,
+      user_id text not null references users(id) on delete cascade,
+      created_at text not null default ${NOW}
+    ) strict
+    `,
+    `create index idx_trusted_devices_user on trusted_devices(user_id, created_at desc)`,
+    `
+    create table rate_limits (
+      key text primary key,
+      window_ends_at integer not null,
+      count integer not null
+    ) strict
+    `,
+
+    // One link per article and collection: keep the oldest, then enforce it.
+    `
+    delete from seed_collection_items where rowid in (
+      select rowid from (
+        select rowid, row_number() over (
+          partition by collection_id, content_item_id order by created_at, id
+        ) as copy
+        from seed_collection_items
+        where content_item_id is not null
+      ) where copy > 1
+    )
+    `,
+    `
+    create unique index idx_seed_collection_items_unique
+      on seed_collection_items(collection_id, content_item_id) where content_item_id is not null
+    `,
+    `
+    insert or ignore into collection_sources (collection_id, category, created_by)
+    select collection_id,
+      trim(case when lower(seed_value) like 'category:%' then substr(seed_value, 10) else seed_value end),
+      created_by
+    from seed_collection_items where seed_type = 'category'
+    `,
+
+    `insert or ignore into user_profiles (user_id) select id from users`,
+    // Typed onboarding topics become search topics, so they fetch articles too.
+    `
+    insert or ignore into topics (id, key, label, kind, value)
+    select lower(hex(randomblob(16))), 'search:' || topic, topic, 'search', topic
+    from (
+      select distinct lower(trim(entry.value)) as topic
+      from user_profiles, json_each(user_profiles.onboarding_topics) entry
+      where entry.type = 'text'
+    ) where length(topic) between 2 and 100
+    `,
+    `
+    insert or ignore into user_topics (user_id, topic_id)
+    select user_profiles.user_id, topics.id
+    from user_profiles, json_each(user_profiles.onboarding_topics) entry
+    join topics on topics.key = 'search:' || lower(trim(entry.value))
+    where entry.type = 'text'
+    `,
+    // Serving used to count as seen. Only a click or like proves the reader saw
+    // it. Their weights already include these signals, hence applied_signal.
+    `
+    insert into user_article_states (
+      user_id, content_item_id, first_viewed_at, last_viewed_at, opened_at, liked_at, applied_signal
+    )
+    select user_id, content_item_id, min(created_at), max(created_at),
+      case when max(clicked) = 1 then min(created_at) end,
+      case when max(liked) = 1 then min(created_at) end,
+      max(clicked) * 0.75 + max(liked) * 1.5
+    from recommendation_impressions
+    group by user_id, content_item_id
+    having max(clicked) = 1 or max(liked) = 1
+    `,
+  ],
 ];
 
 export const SCHEMA_VERSION = migrations.length;
 
-export function applySchema(database: Database) {
+function schemaVersion(database: Database) {
+  return (database.query('pragma user_version').get() as { user_version: number }).user_version;
+}
+
+/** Existing (non-empty) databases that applySchema would change. */
+export function needsMigration(database: Database) {
+  const current = schemaVersion(database);
+  return current > 0 && current < SCHEMA_VERSION;
+}
+
+export function applySchema(database: Database, targetVersion = SCHEMA_VERSION) {
   database.transaction(() => {
-    const { user_version: current } = database.query('pragma user_version').get() as { user_version: number };
+    const current = schemaVersion(database);
     if (current > SCHEMA_VERSION) {
       throw new Error(`Database schema version ${current} is newer than supported version ${SCHEMA_VERSION}`);
     }
+    if (current >= targetVersion) {
+      return;
+    }
 
-    for (let version = current; version < SCHEMA_VERSION; version += 1) {
+    for (let version = current; version < targetVersion; version += 1) {
       for (const statement of migrations[version]) {
         database.run(statement);
       }
     }
-    database.run(`pragma user_version = ${SCHEMA_VERSION}`);
-  })();
+    database.run(`pragma user_version = ${targetVersion}`);
+  }).immediate();
 }
