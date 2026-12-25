@@ -32,7 +32,8 @@ export function LeadPhoto({ image, title, deck, small = false }: { image: Photo 
   );
 }
 
-export const photoCredit = (image: Photo) => image.artist || image.credit || 'Wikimedia Commons';
+/** Commons often repeats itself, as in "Unknown author Unknown author". */
+export const photoCredit = (image: Photo) => (image.artist || image.credit || 'Wikimedia Commons').replace(/^(.{3,}?)\s*\1$/, '$1');
 
 /** Foil follows the pointer, or the tilt of a phone that shares it without asking. Reduced motion turns both off. */
 const still = matchMedia('(prefers-reduced-motion: reduce)');

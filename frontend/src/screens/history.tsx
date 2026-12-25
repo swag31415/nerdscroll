@@ -16,6 +16,8 @@ function what(item: HistoryItem) {
   const parts = [fromDeck(item.kind, item.deck?.label ?? deckOf(item))];
   if (item.state.readMs >= 1000) parts.push(`read ${duration(item.state.readMs)}`);
   if (isSaved(item)) parts.push('saved');
+  if (item.state.liked) parts.push('liked'); // From before the binder existed.
+  if (item.state.opened && item.state.readMs < 1000) parts.push('opened on Wikipedia');
   if (parts.length === 1 && item.kind !== 'wild') parts.push('scrolled past');
   return parts.join(' · ');
 }
