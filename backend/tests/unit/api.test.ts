@@ -114,6 +114,43 @@ describe('collections', () => {
   });
 });
 
+test('no route shows one member anything about another', async () => {
+  const a = await reader('a@example.com');
+  const b = await reader('b@example.com');
+  await call('/api/me', { method: 'PATCH', cookie: a.cookie, body: { name: 'Private Name' } });
+  await call('/api/decks', { cookie: a.cookie, body: { key: 'my private subject', label: 'Hidden label' } });
+  await call('/api/preferences', { method: 'PATCH', cookie: a.cookie, body: { wildRate: 0 } });
+  await call('/api/decks', { cookie: b.cookie, body: { key: 'Category:Tiny category' } });
+  await drainJobs();
+  const [saved, muted, queued] = (await call('/api/feed?count=3', { cookie: a.cookie })).json.items;
+  await call(`/api/articles/${saved.id}/save`, { method: 'PUT', cookie: a.cookie });
+  await call(`/api/articles/${muted.id}/dismiss`, { method: 'PUT', cookie: a.cookie, body: { reason: 'topic_now' } });
+  await call(`/api/articles/${queued.id}/queue`, { method: 'PUT', cookie: a.cookie });
+  await call('/api/feed/events', { cookie: a.cookie, body: { events: [
+    { articleId: saved.id, type: 'viewed', visibleMs: 2000 }, { articleId: saved.id, type: 'read', readId: 'opening-1', activeMs: 60_000 },
+  ] } });
+  const tables = ['user_article_states', 'user_topics', 'mutes', 'feed_queue', 'reading_sessions', 'user_profiles', 'sessions'];
+  const ofA = () => JSON.stringify(tables.map((table) => db.query(`select * from ${table} where user_id = ?`).all(a.id)));
+  const before = ofA();
+  const { decks: [deck], mutes: [mute] } = (await call('/api/decks', { cookie: a.cookie })).json;
+  const own = (await call('/api/me/export', { cookie: a.cookie })).json;
+  expect(JSON.stringify(own)).toContain(saved.id); // What the sweep looks for is really there.
+
+  const secrets = [a.id, 'a@example.com', 'Private Name', 'private subject', 'Hidden label', deck.id, mute.id, ...[saved, muted, queued].map((item: any) => `"${item.id}"`)];
+  const paths = new Map(app.routes.filter((route) => route.path.startsWith('/api/') && !route.path.includes('*') && route.method !== 'ALL').map((route) => [`${route.method} ${route.path}`, route]));
+  for (const { method, path } of paths.values()) {
+    if (/logout|sign-out/.test(path) || (method === 'DELETE' && path === '/api/me')) continue;
+    for (const id of path.includes(':id') ? [saved.id, deck.id, mute.id, a.id] : ['']) {
+      const url = path.replace(':id', id) + (path.endsWith('/search') ? '?q=private' : path.endsWith('/stats') ? '?since=2020-01-01' : '');
+      const { status, json } = await call(url, { method, cookie: b.cookie, body: method === 'GET' ? undefined : { adjust: 'more' } });
+      if (id) expect([method, url, status >= 400 || method === 'DELETE']).toEqual([method, url, true]);
+      const text = JSON.stringify(json);
+      expect([method, url, secrets.filter((secret) => text.includes(secret))]).toEqual([method, url, []]);
+    }
+  }
+  expect(ofA()).toBe(before);
+});
+
 test('analytics: readers see their own activity, admins see totals only', async () => {
   const a = await reader('a@example.com');
   const b = await reader('b@example.com');

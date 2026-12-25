@@ -143,6 +143,8 @@ const migrations: string[][] = [
     `alter table content_items add column body_bytes integer`,
     // Why a stored article may not enter feeds, e.g. 'stub'. Empty means it may.
     `alter table content_items add column skip_reason text not null default ''`,
+    // What a member calls themselves. Only they and admins see it.
+    `alter table users add column name text`,
     `alter table user_profiles add column wild_rate real not null default 0.2 check (wild_rate between 0 and 1)`,
     // Saves, reads and dismissals before this moment no longer teach the feed.
     `alter table user_profiles add column learning_since text not null default ''`,

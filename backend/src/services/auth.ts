@@ -8,6 +8,7 @@ import { enforce, refund, type Limit } from './rateLimit';
 
 const QUARTER_HOUR = 15 * 60;
 const HOUR = 60 * 60;
+const DAY = 24 * HOUR;
 const DEVICES_PER_USER = 10;
 
 export function normalizeEmail(email: string) {
@@ -20,10 +21,10 @@ export function isEmail(email: string) {
 
 // --- Accounts -----------------------------------------------------------------
 
-function insertUser(email: string, passwordHash: string, role: UserRole) {
+function insertUser(email: string, passwordHash: string, role: UserRole, name: string | null = null) {
   const id = crypto.randomUUID();
-  const inserted = db.query('insert into users (id, email, password_hash, role) values (?, ?, ?, ?) on conflict (email) do nothing')
-    .run(id, email, passwordHash, role).changes > 0;
+  const inserted = db.query('insert into users (id, email, password_hash, role, name) values (?, ?, ?, ?, ?) on conflict (email) do nothing')
+    .run(id, email, passwordHash, role, name).changes > 0;
   if (!inserted) return null;
   db.query('insert into user_profiles (user_id) values (?)').run(id);
   return id;
@@ -32,26 +33,40 @@ function insertUser(email: string, passwordHash: string, role: UserRole) {
 const emailTaken = () => new ApiError(409, 'EMAIL_ALREADY_EXISTS', 'This email cannot be registered');
 const inviteInvalid = () => new ApiError(403, 'INVITE_INVALID', 'This invite code is not valid');
 
-export async function registerUser(input: { email: string; password: string; inviteCode: string; client: string }) {
+export async function registerUser(input: { name: string | null; email: string; password: string; inviteCode: string; client: string }) {
   if (env.registrationMode === 'closed') throw new ApiError(403, 'REGISTRATION_CLOSED', 'Registration is closed');
   enforce({ key: `register:${input.client}`, max: 10, windowSeconds: HOUR });
 
-  const byInvite = env.registrationMode === 'invite';
+  const invited = inviteIsValid(input.inviteCode);
   // Checked before the email, so strangers cannot probe which accounts exist.
-  if (byInvite && !inviteIsValid(input.inviteCode)) throw inviteInvalid();
+  if (env.registrationMode === 'invite' && !invited) throw inviteInvalid();
   const email = normalizeEmail(input.email);
   // Reserved addresses are created only on the server (scripts/create-admin.ts).
   // The answer matches an existing account, so it does not reveal the difference.
   if (env.adminEmails.includes(email) || db.query('select 1 from users where email = ?').get(email)) throw emailTaken();
 
-  const passwordHash = await Bun.password.hash(input.password);
-  const userId = db.transaction(() => {
-    const id = insertUser(email, passwordHash, 'user');
-    if (!id) throw emailTaken();
-    if (byInvite && !consumeInvite(input.inviteCode, id)) throw inviteInvalid();
-    return id;
-  })();
-  return { ...createSession(userId), deviceToken: trustDevice(userId) };
+  // Counts accounts, not tries. The site-wide cap bounds sign-ups from many
+  // addresses at once; people with an invite still get in when it is reached.
+  const limits: Limit[] = [{ key: `accounts:${input.client}`, max: 10, windowSeconds: DAY }];
+  if (!invited) limits.push({ key: 'accounts:site', max: 200, windowSeconds: DAY });
+  enforce(...limits); // Charged before the slow hash, so parallel sign-ups cannot slip through.
+  try {
+    const passwordHash = await Bun.password.hash(input.password);
+    const userId = db.transaction(() => {
+      const id = insertUser(email, passwordHash, 'user', input.name);
+      if (!id) throw emailTaken();
+      if (invited && !consumeInvite(input.inviteCode, id)) throw inviteInvalid();
+      return id;
+    })();
+    return { ...createSession(userId), deviceToken: trustDevice(userId) };
+  } catch (error) {
+    limits.forEach(refund);
+    throw error;
+  }
+}
+
+export function renameUser(userId: string, name: string | null) {
+  db.query('update users set name = ? where id = ?').run(name, userId);
 }
 
 /** For the server-side script only; there is no route to this. */
@@ -144,10 +159,10 @@ export function logoutSession(sessionId: string | null) {
 export function getCurrentUser(request: Request): AuthenticatedUser | null {
   const sessionId = readSessionId(request);
   if (!sessionId) return null;
-  const user = db.query<{ id: string; email: string; role: UserRole; created_at: string; topics: number }, [string, string]>(`
-    select u.id, u.email, u.role, u.created_at, (select count(*) from user_topics ut where ut.user_id = u.id) as topics
+  const user = db.query<{ id: string; email: string; name: string | null; role: UserRole; created_at: string; topics: number }, [string, string]>(`
+    select u.id, u.email, u.name, u.role, u.created_at, (select count(*) from user_topics ut where ut.user_id = u.id) as topics
     from sessions s join users u on u.id = s.user_id
     where s.id = ? and s.expires_at > ?
   `).get(sessionId, nowIso());
-  return user && { id: user.id, email: user.email, role: user.role, createdAt: user.created_at, hasOnboarding: user.topics > 0 };
+  return user && { id: user.id, email: user.email, name: user.name, role: user.role, createdAt: user.created_at, hasOnboarding: user.topics > 0 };
 }

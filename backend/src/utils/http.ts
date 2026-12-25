@@ -49,6 +49,18 @@ export function stringField(body: JsonObject, name: string, options: { min?: num
   return text;
 }
 
+/** A display name on one line, or null when empty. */
+export function nameField(body: JsonObject, optional: boolean) {
+  const { name } = body;
+  if (typeof name !== 'string') {
+    if (optional && (name === undefined || name === null)) return null;
+    throw invalid('name must be a string');
+  }
+  const text = name.normalize('NFC').replace(/[\p{Cc}\s]+/gu, ' ').trim();
+  if (text.length > 60) throw invalid('name must be at most 60 characters');
+  return text || null;
+}
+
 export function numberField(body: JsonObject, name: string, min: number, max: number) {
   const value = body[name];
   if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {

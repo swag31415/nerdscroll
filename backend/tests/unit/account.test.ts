@@ -39,7 +39,7 @@ describe('passwords', () => {
     const admin = await adminCookie();
     const { id, cookie } = await reader('a@example.com');
     expect((await call('/api/admin/members', { cookie: admin.cookie })).json.members.map((member: any) => Object.keys(member)))
-      .toEqual([['id', 'email', 'role', 'createdAt'], ['id', 'email', 'role', 'createdAt']]);
+      .toEqual([['id', 'email', 'name', 'role', 'createdAt'], ['id', 'email', 'name', 'role', 'createdAt']]);
     const link = async () => {
       const { json } = await call(`/api/admin/members/${id}/reset-link`, { method: 'POST', cookie: admin.cookie });
       return json.resetLink.path.replace('/#reset=', '') as string;

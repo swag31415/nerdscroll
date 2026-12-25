@@ -2,12 +2,12 @@ import { Hono } from 'hono';
 import { requireAuth } from '../middleware/auth';
 import { changePassword, deleteAccount, exportAccount, signOutEverywhere } from '../services/account';
 import { countActivity, listHistory, listSaved, SAVED_SORT_NAMES, unsaveMany, type SavedSort } from '../services/articles';
-import { deviceIsTrusted, trustDevice } from '../services/auth';
+import { deviceIsTrusted, getCurrentUser, renameUser, trustDevice } from '../services/auth';
 import { enforce } from '../services/rateLimit';
 import { resetLearning } from '../services/taste';
 import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie } from '../utils/auth';
 import { toIsoTimestamp } from '../utils/db';
-import { countParam, invalid, readJson, type JsonObject } from '../utils/http';
+import { countParam, invalid, nameField, readJson, type JsonObject } from '../utils/http';
 
 const me = new Hono();
 
@@ -23,6 +23,12 @@ me.get('/', (c) => {
   // Readers who signed in before device tokens existed get one here.
   if (!deviceIsTrusted(user.id, readDeviceToken(c))) setDeviceCookie(c, trustDevice(user.id));
   return c.json({ authenticated: true, user });
+});
+
+me.patch('/', async (c) => {
+  const { id } = requireAuth(c);
+  renameUser(id, nameField(await readJson(c), false));
+  return c.json({ user: getCurrentUser(c.req.raw) });
 });
 
 me.delete('/', async (c) => {

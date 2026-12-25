@@ -4,7 +4,7 @@ import { resetPassword } from '../services/account';
 import { isEmail, loginUser, logoutSession, registerUser } from '../services/auth';
 import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie, setSessionCookie } from '../utils/auth';
 import { clientBucket } from '../utils/clientIp';
-import { invalid, readJson, stringField, type JsonObject } from '../utils/http';
+import { invalid, nameField, readJson, stringField, type JsonObject } from '../utils/http';
 
 const auth = new Hono();
 
@@ -30,7 +30,7 @@ auth.post('/register', async (c) => {
   if (password.length < 8) throw invalid('password must be at least 8 characters');
   const inviteCode = body.inviteCode ?? '';
   if (typeof inviteCode !== 'string' || inviteCode.length > 100) throw invalid('inviteCode must be a string');
-  return signIn(c, await registerUser({ email, password, inviteCode, client: clientBucket(c) }));
+  return signIn(c, await registerUser({ name: nameField(body, true), email, password, inviteCode, client: clientBucket(c) }));
 });
 
 auth.post('/login', async (c) => {
