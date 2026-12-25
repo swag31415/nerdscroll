@@ -7,7 +7,11 @@
     "dev": "bun --watch src/index.ts",
     "start": "bun src/index.ts",
     "test": "bun test tests/unit",
-    "typecheck": "bunx tsc --noEmit"
+    "typecheck": "bunx tsc --noEmit",
+    "test:e2e": "playwright test",
+    "create-admin": "bun scripts/create-admin.ts",
+    "backup": "bun scripts/backup.ts",
+    "restore": "bun scripts/restore.ts"
   },
   "devDependencies": {
     "@playwright/test": "^1.66.1",
