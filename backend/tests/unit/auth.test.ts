@@ -15,8 +15,8 @@ const login = (email: string, password: string, options: { cookie?: string; head
 );
 
 describe('registration', () => {
-  test('is closed by default', () => {
-    expect(loadConfig({}).registrationMode).toBe('closed');
+  test('is open by default', () => {
+    expect(loadConfig({}).registrationMode).toBe('open');
   });
 
   test('in invite mode, an invite works exactly once', async () => {
@@ -70,6 +70,77 @@ describe('registration', () => {
     expect((await call('/api/auth/registration')).json).toEqual({ mode: 'open' });
     expect((await call('/api/auth/register', { body: { email: 'a@example.com', password: PASSWORD } })).status).toBe(200);
     expect(scalar(`select role from users`)).toBe('user');
+  });
+
+  const join = (name: string | number, ip: string, options: { inviteCode?: string; headers?: Record<string, string>; peer?: string } = {}) => call('/api/auth/register', {
+    body: { email: `${name}@example.com`, password: PASSWORD, inviteCode: options.inviteCode },
+    peer: options.peer ?? '172.18.0.1', headers: { 'cf-connecting-ip': ip, ...options.headers },
+  });
+
+  test('a name is optional, private, and can be changed or cleared', async () => {
+    env.registrationMode = 'open';
+    const register = (email: string, name?: unknown) => call('/api/auth/register', { body: { email, password: PASSWORD, name } });
+    const cookie = cookies(await register('a@example.com', '  Ada\n <b>Lovelace</b> '));
+    const name = async () => (await call('/api/me', { cookie })).json.user.name;
+    expect(await name()).toBe('Ada <b>Lovelace</b>'); // Plain text; clients never render it as HTML.
+    expect((await call('/api/me/export', { cookie })).json.account.name).toBe('Ada <b>Lovelace</b>');
+    const rename = (value: unknown) => call('/api/me', { method: 'PATCH', cookie, body: { name: value } });
+    expect((await rename('Zoë')).json.user).toMatchObject({ email: 'a@example.com', name: 'Zoë' });
+    expect((await call('/api/admin/members', { cookie: (await adminCookie()).cookie })).json.members[0].name).toBe('Zoë');
+    for (const bad of [undefined, null, 7, 'x'.repeat(61)]) expect((await rename(bad)).status).toBe(400);
+    expect((await rename(' ')).json.user.name).toBeNull();
+    expect((await register('b@example.com', 'x'.repeat(61))).status).toBe(400);
+    expect((await register('b@example.com', '')).status).toBe(200);
+    expect(scalar(`select name from users where email = 'b@example.com'`)).toBeNull();
+  });
+
+  test('open mode uses up a valid invite and ignores a wrong one', async () => {
+    env.registrationMode = 'open';
+    const { cookie } = await adminCookie();
+    const { invite } = (await call('/api/admin/invites', { cookie, body: {} })).json;
+    expect((await join('a', '', { inviteCode: 'WRONG' })).status).toBe(200);
+    expect((await join('b', '', { inviteCode: invite.code })).status).toBe(200);
+    expect((await join('c', '', { inviteCode: invite.code })).status).toBe(200);
+    expect(scalar('select used_by from invites')).toBe(scalar(`select id from users where email = 'b@example.com'`));
+  });
+
+  test('one address gets 10 tries an hour and 10 accounts a day, whatever headers it sends', async () => {
+    Object.assign(env, { registrationMode: 'open', trustedClientIpHeader: 'cf-connecting-ip' });
+    const statuses: number[] = [];
+    // The edge sets the real address; anything the client adds is ignored, and so is changing the end of an IPv6 address.
+    for (let n = 0; n < 12; n += 1) statuses.push((await join(n, `2001:db8:1:2::${n + 1}`, { headers: { 'x-forwarded-for': `198.51.100.${n}`, 'x-real-ip': `198.51.100.${n}` } })).status);
+    expect(statuses).toEqual([...Array(10).fill(200), 429, 429]);
+    expect((await join('elsewhere', '2001:db8:1:3::1')).status).toBe(200);
+
+    const nextHour = Date.now() + 3_601_000;
+    db.query('update rate_limits set window_ends_at = 0 where window_ends_at < ?').run(nextHour);
+    expect((await join('later', '2001:db8:1:2::1')).status).toBe(429);
+
+    // Someone reaching the port without the tunnel cannot pick an address.
+    const direct: number[] = [];
+    for (let n = 0; n < 12; n += 1) direct.push((await join(`direct${n}`, `198.51.100.${n}`, { peer: '203.0.113.9' })).status);
+    expect(direct.filter((status) => status === 200)).toHaveLength(10);
+  }, 30_000);
+
+  test('parallel sign-ups cannot slip past the limit, and failures do not use up accounts', async () => {
+    Object.assign(env, { registrationMode: 'open', trustedClientIpHeader: 'cf-connecting-ip' });
+    const same = await Promise.all(Array.from({ length: 4 }, () => join('same', '198.51.100.1')));
+    expect(same.map((result) => result.status).sort()).toEqual([200, 409, 409, 409]);
+    const count = (key: string) => scalar('select count from rate_limits where key = ?', new Bun.CryptoHasher('sha256').update(key).digest('hex'));
+    expect([count('accounts:198.51.100.1'), count('accounts:site')]).toEqual([1, 1]);
+    await Promise.all(Array.from({ length: 15 }, (_, n) => join(`p${n}`, '198.51.100.2')));
+    expect(scalar(`select count(*) from users where email like 'p%'`)).toBe(10);
+  }, 30_000);
+
+  test('the site-wide cap stops a flood from many addresses, but not an invited person', async () => {
+    Object.assign(env, { registrationMode: 'open', trustedClientIpHeader: 'cf-connecting-ip' });
+    const { code } = createInvite(await createAdmin(ADMIN, PASSWORD), 1, '');
+    expect((await join('first', '198.51.100.1')).status).toBe(200);
+    db.query('update rate_limits set count = 200 where key = ?').run(new Bun.CryptoHasher('sha256').update('accounts:site').digest('hex'));
+    const blocked = await join('second', '198.51.100.2');
+    expect(blocked.json.code).toBe('RATE_LIMITED');
+    expect(Number(blocked.headers.get('retry-after'))).toBeGreaterThan(3600);
+    expect((await join('invited', '198.51.100.3', { inviteCode: code })).status).toBe(200);
   });
 });
 
@@ -163,7 +234,7 @@ describe('sessions', () => {
     db.query(`insert into users (id, email, password_hash, role) values ('u1', ?, ?, 'admin')`).run(ADMIN, hash);
     const result = await login('Admin@Example.com', PASSWORD);
     const me = await call('/api/me', { cookie: cookies(result) });
-    expect(me.json).toEqual({ authenticated: true, user: { id: 'u1', email: ADMIN, role: 'admin', createdAt: expect.any(String), hasOnboarding: false } });
+    expect(me.json).toEqual({ authenticated: true, user: { id: 'u1', email: ADMIN, role: 'admin', name: null, createdAt: expect.any(String), hasOnboarding: false } });
     expect(scalar('select count(*) from trusted_devices')).toBe(1);
   });
 

@@ -84,8 +84,8 @@ export async function resetPassword(client: string, token: string, password: str
 // --- Members, export and deletion ------------------------------------------------------
 
 export function listMembers() {
-  return db.query<{ id: string; email: string; role: UserRole; createdAt: string }, []>(`
-    select id, email, role, created_at as createdAt from users order by created_at, id
+  return db.query<{ id: string; email: string; name: string | null; role: UserRole; createdAt: string }, []>(`
+    select id, email, name, role, created_at as createdAt from users order by created_at, id
   `).all();
 }
 
@@ -94,7 +94,7 @@ export function exportAccount(userId: string) {
   const rows = (sql: string) => db.query<Record<string, unknown>, [string]>(sql).all(userId);
   return {
     exportedAt: nowIso(),
-    account: rows('select email, role, created_at as createdAt, last_active_at as lastActiveAt from users where id = ?')[0],
+    account: rows('select email, name, role, created_at as createdAt, last_active_at as lastActiveAt from users where id = ?')[0],
     wildRate: getWildRate(userId),
     learningSince: learningSince(userId) || null,
     decks: rows(`

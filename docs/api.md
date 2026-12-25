@@ -65,23 +65,30 @@ fields are always `http` or `https`. The only HTML is `sections[].html` in the [
 Public. Never an error when signed out.
 
 ```json
-{ "authenticated": true, "user": { "id": "…", "email": "reader@example.com", "role": "user", "createdAt": "…", "hasOnboarding": true } }
+{ "authenticated": true, "user": { "id": "…", "email": "reader@example.com", "name": "Ada", "role": "user", "createdAt": "…", "hasOnboarding": true } }
 ```
 
-Signed out: `{ "authenticated": false, "user": null }`. `hasOnboarding` is true when the reader follows at least one topic.
+Signed out: `{ "authenticated": false, "user": null }`. `name` is null if not given. `hasOnboarding` is true when the reader follows at least one topic.
 
 ### `GET /api/auth/registration`
 
-Public. `{ "mode": "open" | "invite" | "closed" }`. Use it to decide whether to show an invite field.
+Public. `{ "mode": "open" | "invite" | "closed" }`. `open` by default. Use it to decide whether to show sign-up and an
+invite field.
 
 ### `POST /api/auth/register`
 
 ```json
-{ "email": "reader@example.com", "password": "at least 8 characters", "inviteCode": "ABCDE-FGH12-…" }
+{ "name": "Ada", "email": "reader@example.com", "password": "at least 8 characters", "inviteCode": "ABCDE-FGH12-…" }
 ```
 
-`inviteCode` is needed only in `invite` mode; case, spaces and dashes are ignored. Returns `{ "success": true }` and signs in.
-Limited to 10 tries an hour per client. Addresses in `ADMIN_EMAILS` always get `409`, in every mode.
+`name` is optional: plain text, at most 60 characters, seen only by the member and admins. The only password rule is 8-1024
+characters. An address already in use is `409 EMAIL_ALREADY_EXISTS`.
+
+`inviteCode` is required only in `invite` mode. In `open` mode a valid code is used up and a wrong one is ignored. Case, spaces and
+dashes do not matter. Returns `{ "success": true }` and signs in.
+
+Limits (`429`): 10 tries an hour and 10 new accounts a day per client address, and 200 new accounts a day for the whole site. A valid
+invite skips the site-wide limit. Addresses in `ADMIN_EMAILS` always get `409`, in every mode.
 
 ### `POST /api/auth/login`
 
@@ -97,6 +104,7 @@ Always `{ "success": true }`.
 
 | Request | Body | Effect |
 |---|---|---|
+| `PATCH /api/me` | `{ name }` | Changes the name, or clears it with `""`. Returns `{ user }` |
 | `PUT /api/me/password` | `{ currentPassword, newPassword }` | Changes the password. Every other sign-in and remembered device ends; this one stays |
 | `POST /api/me/sign-out-everywhere` | | Ends every sign-in, this one too |
 | `POST /api/me/reset-learning` | | Returns `{ learningSince }`. Earlier saves, reads and dismissals stop shaping the score, learned topics and `nicheFloor`. Saves, history, decks and mutes stay |
@@ -495,7 +503,7 @@ All need an admin account.
 | `GET /api/admin/jobs/:id` | | `{ job }` |
 | `POST /api/admin/jobs/:id/retry` | | `{ job }`, failed jobs only |
 | `GET /api/admin/status` | | Library health, below |
-| `GET /api/admin/members` | | `{ members: [{ id, email, role, createdAt }] }` |
+| `GET /api/admin/members` | | `{ members: [{ id, email, name, role, createdAt }] }` |
 | `POST /api/admin/members/:id/reset-link` | | `201 { resetLink: { path, expiresAt } }`. Put the site address in front of `path` |
 | `GET /api/admin/invites` | | `{ invites: [{ id, note, createdAt, expiresAt, usedAt, status }] }` |
 | `POST /api/admin/invites` | `{ expiresInDays?, note? }` | `201 { invite: { id, code, note, expiresAt } }` |

@@ -55,7 +55,7 @@ mount, so SQLite can truncate a log the app is still using. Run commands inside 
 | `REDIS_PASSWORD` | none; Compose requires it | Redis password. Use letters and digits |
 | `WIKIMEDIA_CONTACT` | none | A URL or address for the `User-Agent`, sent to Wikimedia with every request |
 | `WIKIMEDIA_REQUESTS_PER_MINUTE` | 120 with a contact, 8 without | Wikimedia allows 200 and 10 |
-| `REGISTRATION_MODE` | `closed` | `open`, `invite` or `closed` |
+| `REGISTRATION_MODE` | `open` | `open`, `invite` or `closed` |
 | `COOKIE_SECURE` | true in production | See above |
 | `TRUSTED_CLIENT_IP_HEADER` | none; `cf-connecting-ip` in Compose | Header holding the client address, believed only from a local peer |
 | `SQLITE_PATH` | `./data/nerdscroll.sqlite` | Database file |
@@ -91,8 +91,9 @@ Every Wikimedia call shares one per-minute budget with at most three connections
 
 ## Accounts
 
-Registration is closed by default. `REGISTRATION_MODE=open` lets anyone sign up. `invite` asks for a code, which admins make and which
-expires after 14 days. The app sends no email. When someone
+Anyone can sign up with an email and password. Emails are not verified. Each client address can make 10 accounts a day, and the whole
+site 200. Admins can make invite codes, which expire after 14 days and still work when the site-wide cap is reached. Set
+`REGISTRATION_MODE=invite` to require a code, or `closed` to stop sign-ups. The app sends no email. When someone
 forgets their password, an admin makes a one-time reset link and passes it on. An admin who is locked out makes one on the server:
 
 ```bash

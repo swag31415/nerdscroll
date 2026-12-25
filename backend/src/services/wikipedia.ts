@@ -135,7 +135,9 @@ async function queryPages(params: Params, key: 'pageid' | 'title', interactive =
       const pageassessments = { ...known.pageassessments, ...page.pageassessments };
       pages.set(page[key], { ...known, ...page, categories, pageassessments });
     }
-    if (!data.continue) return [...pages.values()];
+    // Asked about a single file, imageinfo goes on to list its old versions. Popular
+    // files have dozens, and only the current one matters here.
+    if (!data.continue || data.continue.iistart) return [...pages.values()];
     next = data.continue;
   }
   throw new UpstreamError('unavailable', 'Wikipedia kept continuing past the safety limit');

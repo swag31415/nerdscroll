@@ -40,6 +40,12 @@ describe('Wikimedia client', () => {
     expect(licences.has('Picture 14.png')).toBe(false);
   });
 
+  test('a single image is looked up once, without walking its old versions', async () => {
+    const licences = await fetchImageLicences(['Picture 10.png']);
+    expect(licences.get('Picture 10.png')?.license).toBe('CC BY-SA 4.0');
+    expect(wikimedia.requests).toHaveLength(1);
+  });
+
   test('missing pageviews are null, not zero', async () => {
     const views = await fetchMonthlyViews(['22', '97', '98']);
     expect(views.get('22')).toBeNull();
