@@ -1,4 +1,5 @@
 import { db, toIsoTimestamp } from '../utils/db';
+import { learningSince } from './taste';
 
 /**
  * Monthly reader views at the 1st to 99th percentile of English Wikipedia, from
@@ -30,7 +31,7 @@ export function nicheFloor(userId: string) {
     select ci.id, ci.title, ci.monthly_views, s.dismissed_at
     from user_article_states s join content_items ci on ci.id = s.content_item_id
     where s.user_id = ? and s.dismiss_reason = 'too_niche' and s.dismissed_at > ? order by s.dismissed_at desc
-  `).all(userId, toIsoTimestamp(new Date(Date.now() - NICHE_DAYS * 86_400_000)));
+  `).all(userId, [learningSince(userId), toIsoTimestamp(new Date(Date.now() - NICHE_DAYS * 86_400_000))].sort()[1]);
   if (rows.length === 0) return null;
   const median = VIEW_THRESHOLDS[49];
   const highest = Math.max(...rows.map((row) => row.monthly_views ?? median));

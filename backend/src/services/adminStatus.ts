@@ -48,6 +48,7 @@ export function getAdminStatus() {
     },
     wikimedia: upstreamDetails(),
     backups: { enabled: env.backupDir !== '', lastBackupAt: lastBackup() },
+    articles: db.query<{ n: number }, []>(`select count(*) as n from content_items ci where ${ELIGIBLE}`).get()!.n,
     memberCount: db.query<{ n: number }, []>('select count(*) as n from users').get()!.n,
   };
 }

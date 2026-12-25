@@ -6,6 +6,12 @@ import { loadTaste } from './taste';
 type Funnel = { impressions: number; clicks: number; likes: number };
 const FUNNEL = `count(*) as impressions, count(*) filter (where clicked = 1) as clicks, count(*) filter (where liked = 1) as likes`;
 
+/** Today's analytics page shows the deck as plain text. */
+function describe(json: string) {
+  const { deck, ...rest } = parseJsonValue<{ deck?: { label: string } | null }>(json, {});
+  return { ...rest, deck: deck?.label ?? null };
+}
+
 export function getUserAnalytics(userId: string) {
   const recent = db.query<{ title: string; created_at: string; final_score: number; explanation: string; clicked: number; liked: number }, [string]>(`
     select ci.title, ri.created_at, ri.final_score, ri.explanation, ri.clicked, ri.liked
@@ -18,7 +24,7 @@ export function getUserAnalytics(userId: string) {
       .map((interest) => ({ topic: interest.label, weight: interest.strength })),
     summary: db.query<Funnel, [string]>(`select ${FUNNEL} from recommendation_impressions where user_id = ?`).get(userId)!,
     recentRecommendations: recent.map((row) => ({
-      ...row, explanation: parseJsonValue(row.explanation, {}), clicked: row.clicked === 1, liked: row.liked === 1,
+      ...row, explanation: describe(row.explanation), clicked: row.clicked === 1, liked: row.liked === 1,
     })),
   };
 }

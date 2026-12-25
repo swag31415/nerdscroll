@@ -72,6 +72,13 @@ describe('decks', () => {
     await call(`/api/articles/${second.id}/save`, { method: 'PUT', cookie });
     const [topic] = await learned();
     expect(topic).toMatchObject({ strength: 6, articleCount: 2, evidence: [{ type: 'saved' }, { type: 'saved' }] });
+    const muted = (await call('/api/decks/mutes', { cookie, body: { key: topic.key, days: 3 } })).json.mutes;
+    expect(muted).toMatchObject([{ deckId: null, label: topic.label }]);
+    expect((await learned()).map((entry: any) => entry.key)).not.toContain(topic.key);
+    expect((await call('/api/feed?count=30', { cookie })).json.items.some((item: any) => item.categories.includes(topic.label))).toBe(false);
+    await call(`/api/decks/mutes/${muted[0].id}`, { method: 'DELETE', cookie });
+    expect((await learned())[0].key).toBe(topic.key);
+    expect((await call('/api/decks/mutes', { cookie, body: { key: 'search:not mine' } })).status).toBe(400);
     expect((await call('/api/decks', { cookie, body: { key: topic.key } })).json.decks.map((deck: any) => deck.key)).toContain(topic.key);
     expect((await learned()).map((entry: any) => entry.key)).not.toContain(topic.key);
   });
@@ -91,5 +98,6 @@ test('admin status covers restocking, Wikipedia, backups and members, but nobody
   expect(json.restock.memberDecks).toMatchObject({ decks: 1, statuses: { ready: 1 } });
   expect(json.wikimedia).toMatchObject({ paused: true, contactConfigured: false, lastLimitedAt: expect.any(String), pausedUntil: expect.any(String) });
   expect(json).toMatchObject({ backups: { enabled: false, lastBackupAt: null }, memberCount: 2 });
+  expect(json.articles).toBeGreaterThan(500);
   expect(JSON.stringify(json)).not.toMatch(/secret|member@/i);
 });

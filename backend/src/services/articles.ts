@@ -10,6 +10,8 @@ import { httpUrl } from './wikipedia';
 
 const MAX_VISIBLE_MS = 600_000;
 const MAX_READ_MS = 3_600_000;
+/** Source bytes, with markup and references, per minute of reading. The reader counts real words. */
+const BYTES_PER_MINUTE = 2_700;
 
 /**
  * topic_now mutes the deck for a week, too_niche hides very obscure articles
@@ -60,7 +62,7 @@ export const TEXT_LICENSE = { name: 'CC BY-SA 4.0', url: 'https://creativecommon
 export const ARTICLE_COLUMNS = `
   ci.id, ci.title, ci.canonical_url, ci.summary, ci.thumbnail, ci.image_width, ci.image_height, ci.image_license,
   ci.image_license_url, ci.image_artist, ci.image_credit, ci.image_source_url, ci.monthly_views, ci.views_checked_at,
-  ci.grade, ci.fetched_at,
+  ci.grade, ci.body_bytes, ci.fetched_at,
   coalesce((select topics from content_features cf where cf.content_item_id = ci.id), '[]') as categories,
   (select json_group_array(name) from (
     select sc.name from seed_collection_items sci join seed_collections sc on sc.id = sci.collection_id
@@ -85,6 +87,7 @@ export interface ArticleRow {
   monthly_views: number | null;
   views_checked_at: string | null;
   grade: string;
+  body_bytes: number | null;
   fetched_at: string;
   categories: string;
   collections: string;
@@ -119,6 +122,7 @@ export function toArticle(row: ArticleRow) {
     categories: parseJsonValue<string[]>(row.categories, []).slice(0, 5),
     collections: parseJsonValue<string[]>(row.collections, []),
     grade: row.grade || null,
+    readMinutes: row.body_bytes ? Math.max(1, Math.round(row.body_bytes / BYTES_PER_MINUTE)) : null,
     popularity: { percentile: popularityPercentile(row.monthly_views), monthlyViews: row.monthly_views, checkedAt: row.views_checked_at },
     addedAt: row.fetched_at,
     state: {
@@ -160,6 +164,12 @@ function recordReading(userId: string, articleId: string, readId: string, active
   `).get(userId, articleId)!.total;
 }
 
+/** How a seen card was dealt. It outlives the feed session. */
+interface Impression {
+  kind: Why['deal']['kind'];
+  deck: { id: string; label: string } | null;
+}
+
 /** The first real view, open or like of a served card becomes its impression. */
 function recordImpression(userId: string, articleId: string) {
   if (db.query('select 1 from recommendation_impressions where user_id = ? and content_item_id = ?').get(userId, articleId)) return;
@@ -176,7 +186,7 @@ function recordImpression(userId: string, articleId: string) {
     ) values (?, ?, ?, ?, ?, ?, ?, ?, 'content-v2', ?)
   `).run(
     crypto.randomUUID(), userId, articleId, served.session_id, served.position + 1, served.score,
-    toJson({ kind: why.deal.kind, deck: why.deal.deck?.label ?? null }), toJson(why.terms), nowIso(),
+    toJson({ kind: why.deal.kind, deck: why.deal.deck && { id: why.deal.deck.id, label: why.deal.deck.label } } satisfies Impression), toJson(why.terms), nowIso(),
   );
 }
 
@@ -303,8 +313,10 @@ export function applyToArticle(userId: string, articleId: string, action: Articl
 
 export function listHistory(userId: string, count: number, cursor?: string) {
   const [before, beforeId] = cursor ? decodeCursor(cursor, ['string', 'string']) as [string, string] : ['9999', ''];
-  const rows = db.query<ArticleRow & { at: string }, [string, string, string, string, number]>(`
-    select ${ARTICLE_COLUMNS}, s.last_viewed_at as at
+  const rows = db.query<ArticleRow & { at: string; dismiss_reason: string; dealt: string | null }, [string, string, string, string, number]>(`
+    select ${ARTICLE_COLUMNS}, s.last_viewed_at as at, s.dismiss_reason,
+      (select explanation from recommendation_impressions r
+        where r.user_id = s.user_id and r.content_item_id = ci.id order by r.created_at desc limit 1) as dealt
     from user_article_states s join content_items ci on ci.id = s.content_item_id
     where s.user_id = ? and s.last_viewed_at is not null
       and (s.last_viewed_at < ? or (s.last_viewed_at = ? and ci.id < ?))
@@ -313,7 +325,10 @@ export function listHistory(userId: string, count: number, cursor?: string) {
   const page = rows.slice(0, count);
   const last = page.at(-1);
   return {
-    items: page.map((row) => ({ ...toArticle(row), viewedAt: row.at })),
+    items: page.map((row) => {
+      const { kind = null, deck = null } = parseJsonValue<Partial<Impression>>(row.dealt, {});
+      return { ...toArticle(row), viewedAt: row.at, kind, deck, dismissReason: row.dismissed_at ? row.dismiss_reason : null };
+    }),
     nextCursor: rows.length > count && last ? encodeCursor([last.at, last.id]) : null,
     hasMore: rows.length > count,
   };
@@ -339,7 +354,7 @@ export function listSaved(userId: string, options: { count: number; cursor?: str
   }
   const [, key, savedAt, id] = after;
   const pattern = `%${search.replace(/[\\%_]/g, '\\$&')}%`;
-  const rows = db.query<ArticleRow & { at: string; k: string; decks: string }, any[]>(`
+  const matching = `
     with decks as (
       select ta.content_item_id, min(lower(coalesce(ut.label, t.label))) as deck_label,
         json_group_array(json_object('id', t.id, 'label', coalesce(ut.label, t.label))) as decks,
@@ -358,14 +373,18 @@ export function listSaved(userId: string, options: { count: number; cursor?: str
       where s.user_id = ? and s.saved_at is not null
         and (? = '' or d.in_deck = 1)
         and (ci.title like ? escape '\\' or ci.summary like ? escape '\\')
-    )
+    )`;
+  const filters = [deckId, userId, userId, deckId, pattern, pattern];
+  const { total } = db.query<{ total: number }, any[]>(`${matching} select count(*) as total from saved`).get(...filters)!;
+  const rows = db.query<ArticleRow & { at: string; k: string; decks: string }, any[]>(`${matching}
     select * from saved
     where k > ? or (k = ? and (at < ? or (at = ? and id < ?)))
     order by k, at desc, id desc limit ?
-  `).all(deckId, userId, userId, deckId, pattern, pattern, key, key, savedAt, savedAt, id, count + 1);
+  `).all(...filters, key, key, savedAt, savedAt, id, count + 1);
   const page = rows.slice(0, count);
   const last = page.at(-1);
   return {
+    total,
     items: page.map((row) => ({ ...toArticle(row), savedAt: row.at, decks: JSON.parse(row.decks) as Array<{ id: string; label: string }> })),
     nextCursor: rows.length > count && last ? encodeCursor([sort, last.k, last.at, last.id]) : null,
     hasMore: rows.length > count,
@@ -382,4 +401,13 @@ export function unsaveMany(userId: string, articleIds: string[]) {
     for (const id of saved) applyAction(userId, id, { type: 'unsave' });
     return saved;
   })();
+}
+
+/** Articles first seen, saved (and still saved) and first read since a moment. */
+export function countActivity(userId: string, since: string) {
+  return db.query<{ seen: number; saved: number; read: number }, [string, string, string, string]>(`
+    select count(*) filter (where first_viewed_at >= ?) as seen, count(*) filter (where saved_at >= ?) as saved,
+      count(*) filter (where read_at >= ?) as read
+    from user_article_states where user_id = ?
+  `).get(since, since, since, userId)!;
 }

@@ -40,7 +40,7 @@ export function loadConfig(source: Env) {
     // peer is a loopback/private address, i.e. the local tunnel or Docker.
     trustedClientIpHeader: (source.TRUSTED_CLIENT_IP_HEADER || '').trim().toLowerCase(),
 
-    registrationMode: choice(source, 'REGISTRATION_MODE', ['open', 'invite', 'closed'] as const, 'invite'),
+    registrationMode: choice(source, 'REGISTRATION_MODE', ['open', 'invite', 'closed'] as const, 'closed'),
     adminEmails: (source.ADMIN_EMAILS || '').split(',').map((email) => email.trim().toLowerCase()).filter(Boolean),
 
     wikimediaContact,

@@ -26,7 +26,7 @@ describe('access and input', () => {
 
   test('malformed input is always a 4xx', async () => {
     const { cookie } = await adminCookie();
-    const writes = routes.filter((route) => ['POST', 'PUT', 'PATCH'].includes(route.method) && !/logout|sign-out/.test(route.path));
+    const writes = routes.filter((route) => ['POST', 'PUT', 'PATCH'].includes(route.method) && !/logout|sign-out|reset-learning/.test(route.path));
     const bodies = ['{', '[]', 'null', '"x"', '{"email":{},"password":[],"name":{},"topics":[{}],"topic":{},"events":[null],"active":"yes","wildRate":"1","key":7,"weight":"x","adjust":"x","label":{},"days":"x","articleIds":[1],"token":1,"newPassword":2,"currentPassword":[],"seedType":1,"expiresInDays":"x","reason":{}}'];
     for (const { method, path } of writes) {
       for (const body of bodies) {

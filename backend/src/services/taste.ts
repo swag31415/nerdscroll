@@ -1,4 +1,4 @@
-import { db, toIsoTimestamp } from '../utils/db';
+import { db, nowIso, toIsoTimestamp } from '../utils/db';
 import { parseJsonValue } from '../utils/json';
 import { isUsefulCategory } from './categories';
 
@@ -39,7 +39,22 @@ function readPoints(readMs: number) {
   return Math.round((1 + Math.max(0, Math.min(1, progress))) * 100) / 100;
 }
 
+/** When the reader last reset learning, or '' if never. */
+export function learningSince(userId: string) {
+  return db.query<{ at: string }, [string]>('select learning_since as at from user_profiles where user_id = ?').get(userId)?.at ?? '';
+}
+
+export function resetLearning(userId: string) {
+  const now = nowIso();
+  db.query(`
+    insert into user_profiles (user_id, learning_since) values (?, ?)
+    on conflict (user_id) do update set learning_since = excluded.learning_since, updated_at = excluded.learning_since
+  `).run(userId, now);
+  return now;
+}
+
 export function loadTaste(userId: string): Taste {
+  const since = learningSince(userId);
   const taste: Taste = { liked: new Map(), passed: new Map() };
   const rows = db.query<{
     id: string; title: string; categories: string; saved_at: string | null; liked_at: string | null;
@@ -56,9 +71,13 @@ export function loadTaste(userId: string): Taste {
   for (const row of rows) {
     const about = { articleId: row.id, title: row.title };
     const signals: Signal[] = [];
-    if (row.saved_at) signals.push({ type: 'saved', ...about, at: row.saved_at, points: POINTS.saved });
-    if (row.liked_at) signals.push({ type: 'liked', ...about, at: row.liked_at, points: POINTS.liked });
-    if (row.read_at) signals.push({ type: 'read', ...about, at: row.last_read_at || row.read_at, points: readPoints(row.read_ms), readMs: row.read_ms });
+    if (row.saved_at && row.saved_at > since) signals.push({ type: 'saved', ...about, at: row.saved_at, points: POINTS.saved });
+    if (row.liked_at && row.liked_at > since) signals.push({ type: 'liked', ...about, at: row.liked_at, points: POINTS.liked });
+    if (row.read_at) {
+      const readMs = since ? readSince(userId, row.id, since) : row.read_ms;
+      if (readMs >= READ_THRESHOLD_MS) signals.push({ type: 'read', ...about, at: row.last_read_at || row.read_at, points: readPoints(readMs), readMs });
+    }
+    if (signals.length === 0) continue;
     for (const label of usefulCategories(row.categories)) {
       const interest = taste.liked.get(label.toLowerCase()) ?? { label, strength: 0, signals: [] };
       interest.signals.push(...signals);
@@ -75,7 +94,7 @@ export function loadTaste(userId: string): Taste {
     left join content_features cf on cf.content_item_id = ci.id
     where s.user_id = ? and s.dismissed_at > ? and s.dismiss_reason = ''
     order by s.dismissed_at desc limit ${SIGNAL_LIMIT}
-  `).all(userId, toIsoTimestamp(new Date(Date.now() - PASSED_DAYS * 86_400_000)));
+  `).all(userId, [since, toIsoTimestamp(new Date(Date.now() - PASSED_DAYS * 86_400_000))].sort()[1]);
   for (const row of passed) {
     for (const label of usefulCategories(row.categories)) {
       const entry = taste.passed.get(label.toLowerCase()) ?? { label, articles: [] };
@@ -84,6 +103,13 @@ export function loadTaste(userId: string): Taste {
     }
   }
   return taste;
+}
+
+/** Only openings after a reset count, so old reading cannot come back with a new visit. */
+function readSince(userId: string, articleId: string, since: string) {
+  return db.query<{ total: number }, [string, string, string]>(`
+    select coalesce(sum(active_ms), 0) as total from reading_sessions where user_id = ? and content_item_id = ? and started_at > ?
+  `).get(userId, articleId, since)!.total;
 }
 
 export function usefulCategories(json: string) {
