@@ -3,6 +3,7 @@ import { requireAuth } from '../middleware/auth';
 import { applyToArticle, DISMISS_REASONS, type ArticleAction, type DismissReason } from '../services/articles';
 import { queueArticle, unqueueArticle } from '../services/feed';
 import { listMutes } from '../services/mutes';
+import { readArticle } from '../services/reader';
 import { invalid, readJson } from '../utils/http';
 
 const articles = new Hono();
@@ -36,6 +37,8 @@ articles.put('/:id/dismiss', async (c) => {
   return respondWithMutes(c, { type: 'dismiss', reason: reason as DismissReason });
 });
 articles.delete('/:id/dismiss', (c) => respondWithMutes(c, { type: 'undismiss' }));
+
+articles.get('/:id/reader', async (c) => c.json(await readArticle(requireAuth(c).id, c.req.param('id'))));
 
 articles.put('/:id/queue', (c) => c.json({ queued: true, article: queueArticle(requireAuth(c).id, c.req.param('id')) }));
 articles.delete('/:id/queue', (c) => {
