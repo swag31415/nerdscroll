@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
 import { requireAdmin } from '../middleware/auth';
+import { createResetLink, listMembers } from '../services/account';
 import { createCollection, listCollections, queueSeed, setCollectionPublished } from '../services/collections';
 import { createInvite, listInvites, revokeInvite } from '../services/invites';
 import { getJob, jobCounts, retryJob, listJobs, toPublicJob } from '../services/jobs';
@@ -11,6 +12,11 @@ admin.use('*', async (c, next) => {
   requireAdmin(c);
   await next();
 });
+
+// Who has an account, never what they read.
+admin.get('/members', (c) => c.json({ members: listMembers() }));
+
+admin.post('/members/:id/reset-link', (c) => c.json({ resetLink: createResetLink(c.req.param('id')) }, 201));
 
 admin.get('/collections', (c) => c.json({ collections: listCollections() }));
 

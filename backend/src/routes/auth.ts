@@ -1,9 +1,10 @@
 import { Hono, type Context } from 'hono';
 import { env } from '../config';
+import { resetPassword } from '../services/account';
 import { isEmail, loginUser, logoutSession, registerUser } from '../services/auth';
 import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie, setSessionCookie } from '../utils/auth';
 import { clientBucket } from '../utils/clientIp';
-import { invalid, readJson, type JsonObject } from '../utils/http';
+import { invalid, readJson, stringField, type JsonObject } from '../utils/http';
 
 const auth = new Hono();
 
@@ -35,6 +36,15 @@ auth.post('/register', async (c) => {
 auth.post('/login', async (c) => {
   const { email, password } = credentials(await readJson(c));
   return signIn(c, await loginUser({ email, password, client: clientBucket(c), deviceToken: readDeviceToken(c) }));
+});
+
+/** Signs nobody in: the reader uses the new password next. */
+auth.post('/reset', async (c) => {
+  const body = await readJson(c);
+  const { newPassword } = body;
+  if (typeof newPassword !== 'string') throw invalid('newPassword must be a string');
+  await resetPassword(clientBucket(c), stringField(body, 'token', { max: 100 }), newPassword);
+  return c.json({ success: true });
 });
 
 auth.post('/logout', (c) => {

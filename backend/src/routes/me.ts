@@ -1,11 +1,19 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../middleware/auth';
+import { changePassword, deleteAccount, exportAccount, signOutEverywhere } from '../services/account';
 import { listHistory, listSaved, SAVED_SORT_NAMES, unsaveMany, type SavedSort } from '../services/articles';
 import { deviceIsTrusted, trustDevice } from '../services/auth';
-import { readDeviceToken, setDeviceCookie } from '../utils/auth';
-import { countParam, invalid, readJson } from '../utils/http';
+import { enforce } from '../services/rateLimit';
+import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie } from '../utils/auth';
+import { countParam, invalid, readJson, type JsonObject } from '../utils/http';
 
 const me = new Hono();
+
+function password(body: JsonObject, name: string) {
+  const value = body[name];
+  if (typeof value !== 'string' || !value || value.length > 1024) throw invalid(`${name} must be 1-1024 characters`);
+  return value; // Never trimmed.
+}
 
 me.get('/', (c) => {
   const user = c.get('user');
@@ -13,6 +21,35 @@ me.get('/', (c) => {
   // Readers who signed in before device tokens existed get one here.
   if (!deviceIsTrusted(user.id, readDeviceToken(c))) setDeviceCookie(c, trustDevice(user.id));
   return c.json({ authenticated: true, user });
+});
+
+me.delete('/', async (c) => {
+  const { id } = requireAuth(c);
+  await deleteAccount(id, password(await readJson(c), 'password'));
+  clearSessionCookie(c);
+  return c.json({ success: true });
+});
+
+/** Other sign-ins end. This one stays. */
+me.put('/password', async (c) => {
+  const { id } = requireAuth(c);
+  const body = await readJson(c);
+  await changePassword(id, readSessionId(c.req.raw), password(body, 'currentPassword'), password(body, 'newPassword'));
+  setDeviceCookie(c, trustDevice(id));
+  return c.json({ success: true });
+});
+
+me.post('/sign-out-everywhere', (c) => {
+  signOutEverywhere(requireAuth(c).id);
+  clearSessionCookie(c);
+  return c.json({ success: true });
+});
+
+me.get('/export', (c) => {
+  const { id } = requireAuth(c);
+  enforce({ key: `export:${id}`, max: 10, windowSeconds: 3600 });
+  c.header('Content-Disposition', 'attachment; filename="nerdscroll-export.json"');
+  return c.json(exportAccount(id));
 });
 
 me.get('/saved', (c) => {
