@@ -229,7 +229,7 @@ export function TopicSearch({ label, placeholder, followed, onPick, showLabel = 
             const have = followed.has(topic.key);
             return (
               <li key={topic.key}>
-                <button disabled={have} aria-label={have ? `${topic.label}, already a deck` : `Add ${topic.label}`} onClick={() => pick(topic)}>
+                <button disabled={have} aria-label={have ? `${topic.label}, already a deck` : `Add ${topic.type === 'search' ? 'anything about ' : ''}${topic.label}`} onClick={() => pick(topic)}>
                   <span>{topic.type === 'search' ? <>Anything about “{topic.label}”</> : topic.label}
                     <small>{topic.type === 'starter' ? 'Starter deck' : topic.articleCount === null ? '' : plural(topic.articleCount, 'article')}</small></span>
                   <Icon name={have ? 'check' : 'plus'} size={18} />
