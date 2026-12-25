@@ -275,3 +275,17 @@ button,
     align-items: stretch;
   }
 }
+
+.article-figure {
+  margin: 0 0 14px;
+}
+
+.article-figure figcaption,
+.text-license,
+.why {
+  font-size: 0.85rem;
+}
+
+.article-card {
+  overflow-wrap: anywhere;
+}

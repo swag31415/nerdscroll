@@ -3,11 +3,8 @@ const API_BASE = '/api';
 async function request(path, options = {}) {
   const response = await fetch(`${API_BASE}${path}`, {
     credentials: 'include',
-    headers: {
-      'Content-Type': 'application/json',
-      ...(options.headers || {}),
-    },
     ...options,
+    headers: options.body ? { 'Content-Type': 'application/json' } : {},
   });
 
   const data = await response.json();
@@ -24,10 +21,13 @@ export const API = {
   me() {
     return request('/me');
   },
-  register(email, password) {
+  registration() {
+    return request('/auth/registration');
+  },
+  register(email, password, inviteCode) {
     return request('/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({ email, password, inviteCode }),
     });
   },
   login(email, password) {
@@ -45,14 +45,25 @@ export const API = {
       body: JSON.stringify({ topics }),
     });
   },
-  getFeed(count = 10) {
-    return request(`/feed?count=${count}`);
+  replaceTopics(topics) {
+    return request('/preferences/topics', { method: 'PUT', body: JSON.stringify({ topics }) });
   },
-  recordEngagement(contentItemId, eventType, dwellSeconds) {
-    return request('/feed/engagement', {
+  getPreferences() {
+    return request('/preferences');
+  },
+  getFeed(cursor, count = 10) {
+    return request(`/feed?count=${count}${cursor ? `&cursor=${encodeURIComponent(cursor)}` : ''}`);
+  },
+  sendEvent(articleId, type, visibleMs) {
+    return request('/feed/events', {
       method: 'POST',
-      body: JSON.stringify({ contentItemId, eventType, dwellSeconds }),
+      keepalive: true,
+      body: JSON.stringify({ events: [{ articleId, type, visibleMs }] }),
     });
+  },
+  /** action: like, save or dismiss. */
+  setArticle(articleId, action, on) {
+    return request(`/articles/${encodeURIComponent(articleId)}/${action}`, { method: on ? 'PUT' : 'DELETE' });
   },
   getUserAnalytics() {
     return request('/analytics/me/summary');
@@ -80,5 +91,11 @@ export const API = {
       method: 'POST',
       body: JSON.stringify({ seedType, seedValue }),
     });
+  },
+  getJob(id) {
+    return request(`/admin/jobs/${id}`);
+  },
+  createInvite() {
+    return request('/admin/invites', { method: 'POST', body: JSON.stringify({}) });
   },
 };

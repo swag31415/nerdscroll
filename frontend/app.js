@@ -1,9 +1,23 @@
 import { API } from './api.js';
+import { el, safeUrl } from './dom.js';
+import { VisibilityTracker } from './visibility.js';
+
+const FILL_POLL_MS = 5000;
 
 class NerdScrollApp {
   constructor() {
     this.topics = [];
-    this.articleStartTimes = new Map();
+    this.maxTopics = 10;
+    this.editing = false;
+    this.cursor = null;
+    this.hasMore = true;
+    this.loading = false;
+    this.feedVersion = 0;
+    const report = (id, type, visibleMs) => API.sendEvent(id, type, visibleMs).catch(() => {});
+    this.tracker = new VisibilityTracker({
+      onViewed: (id, visibleMs) => report(id, 'viewed', visibleMs),
+      onDwell: (id, visibleMs) => report(id, 'dwell', visibleMs),
+    });
     this.init();
   }
 
@@ -33,7 +47,8 @@ class NerdScrollApp {
 
     document.getElementById('save-topics-btn').addEventListener('click', async () => {
       try {
-        await API.saveOnboarding(this.topics);
+        const topics = this.topics.map((topic) => topic.value);
+        await (this.editing ? API.replaceTopics(topics) : API.saveOnboarding(topics));
         await this.route();
       } catch (error) {
         this.showError('topic-error', error.message);
@@ -43,6 +58,23 @@ class NerdScrollApp {
     document.getElementById('refresh-feed-btn').addEventListener('click', async () => {
       await this.loadFeed(true);
     });
+
+    document.getElementById('edit-topics-btn').addEventListener('click', async () => {
+      try {
+        const { topics, limits } = await API.getPreferences();
+        this.editing = true;
+        this.maxTopics = limits.maxTopics;
+        this.topics = topics.map((topic) => ({ value: topic.key, label: topic.label }));
+        this.renderTopics();
+        this.showScreen('onboarding-screen');
+      } catch (error) {
+        this.showError('feed-error', error.message);
+      }
+    });
+
+    new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) this.loadFeed();
+    }, { rootMargin: '600px' }).observe(document.getElementById('feed-end'));
 
     document.getElementById('logout-btn').addEventListener('click', async () => {
       await API.logout();
@@ -55,6 +87,9 @@ class NerdScrollApp {
       const me = await API.me();
       if (!me.authenticated) {
         this.showScreen('auth-screen');
+        const { mode } = await API.registration();
+        document.getElementById('invite-field').classList.toggle('hidden', mode !== 'invite');
+        document.getElementById('register-form').classList.toggle('hidden', mode === 'closed');
         return;
       }
 
@@ -95,7 +130,7 @@ class NerdScrollApp {
     const passwordInput = document.getElementById(`${mode}-password`);
 
     try {
-      await API[mode](emailInput.value, passwordInput.value);
+      await API[mode](emailInput.value, passwordInput.value, document.getElementById('register-invite').value);
       await this.route();
     } catch (error) {
       this.showError('auth-error', error.message);
@@ -109,115 +144,153 @@ class NerdScrollApp {
       return;
     }
 
-    if (this.topics.includes(topic) || this.topics.length >= 10) {
+    if (this.topics.some((entry) => entry.label.toLowerCase() === topic.toLowerCase()) || this.topics.length >= this.maxTopics) {
       return;
     }
 
-    this.topics.push(topic);
+    this.topics.push({ value: topic, label: topic });
     input.value = '';
     this.renderTopics();
   }
 
   renderTopics() {
-    const topicList = document.getElementById('topic-list');
-    topicList.innerHTML = this.topics
-      .map((topic) => `<button class="chip" data-topic="${topic}">${topic} ×</button>`)
-      .join('');
-
-    for (const chip of topicList.querySelectorAll('.chip')) {
-      chip.addEventListener('click', () => {
-        this.topics = this.topics.filter((topic) => topic !== chip.dataset.topic);
+    document.getElementById('topic-list').replaceChildren(...this.topics.map((topic) => el('button', {
+      class: 'chip',
+      type: 'button',
+      onclick: () => {
+        this.topics = this.topics.filter((entry) => entry !== topic);
         this.renderTopics();
-      });
-    }
-
-    document.getElementById('save-topics-btn').disabled = this.topics.length < 3;
+      },
+    }, `${topic.label} ×`)));
+    document.getElementById('save-topics-btn').disabled = this.topics.length < (this.editing ? 1 : 3);
   }
 
   async loadFeed(reset = false) {
-    this.hideError('feed-error');
     if (reset) {
-      document.getElementById('feed-container').innerHTML = '';
+      this.feedVersion += 1;
+      this.cursor = null;
+      this.hasMore = true;
+      this.loading = false;
+      this.tracker.reset();
+      document.getElementById('feed-container').replaceChildren();
+    } else if (!this.cursor) {
+      return; // The first page has not loaded yet.
     }
+    if (this.loading || !this.hasMore) return;
+    this.loading = true;
+    this.hideError('feed-error');
+    clearTimeout(this.pollTimer);
+    const version = this.feedVersion;
 
     try {
-      const { posts, inventory } = await API.getFeed(10);
-      const empty = document.getElementById('feed-empty');
-      empty.classList.toggle('hidden', posts.length > 0);
-      if (posts.length === 0) {
-        empty.textContent = inventory.refillPending
-          ? 'Fresh Wikipedia recommendations are being prepared by another request. Refresh in a moment.'
-          : inventory.refillFailed
-          ? 'We could not reach Wikipedia to refill this feed. Your existing recommendations are safe; refresh later.'
-          : inventory.refillAttempted
-          ? 'This reader has caught up. We checked the active Wikipedia category collections but found no new articles yet; refresh later or ask an admin to add another category.'
-          : 'No unseen recommendations are available. An admin can add a Wikipedia category collection to enable automatic refill.';
+      const page = await API.getFeed(this.cursor);
+      if (version !== this.feedVersion) return;
+      this.cursor = page.nextCursor;
+      this.hasMore = page.hasMore;
+      document.getElementById('feed-container').append(...page.items.map((item) => this.renderArticle(item)));
+      this.showStatus(page);
+      if (!page.hasMore && page.status.filling) {
+        // The same cursor picks up new articles once they arrive.
+        this.pollTimer = setTimeout(() => {
+          this.hasMore = true;
+          this.loadFeed();
+        }, FILL_POLL_MS);
       }
-      this.renderPosts(posts);
+    } catch (error) {
+      if (version === this.feedVersion) this.showError('feed-error', error.message);
+    } finally {
+      if (version === this.feedVersion) this.loading = false;
+    }
+    this.loadIfEndIsNear();
+  }
+
+  /** An observer only fires on changes, so short pages need a second look. */
+  loadIfEndIsNear() {
+    const { top } = document.getElementById('feed-end').getBoundingClientRect();
+    const failed = !document.getElementById('feed-error').classList.contains('hidden');
+    if (this.hasMore && !this.loading && !failed && top < window.innerHeight + 600) this.loadFeed();
+  }
+
+  showStatus({ hasMore, status }) {
+    const node = document.getElementById('feed-status');
+    node.classList.toggle('hidden', hasMore && !status.filling);
+    node.textContent = status.filling
+      ? 'Filling your feed with new Wikipedia articles…'
+      : 'You are all caught up. Add a topic to see more.';
+  }
+
+  renderArticle(item) {
+    const { why, state } = item;
+    const toggle = (action, onLabel, offLabel, primary) => {
+      const key = { like: 'liked', save: 'saved' }[action];
+      const button = el('button', {
+        class: `${primary ? 'primary-btn' : 'secondary-btn'} ${action}-button`,
+        type: 'button',
+        'aria-pressed': String(state[key]),
+        onclick: () => this.attempt(async () => {
+          Object.assign(state, (await API.setArticle(item.id, action, !state[key])).state);
+          button.textContent = state[key] ? onLabel : offLabel;
+          button.setAttribute('aria-pressed', String(state[key]));
+        }),
+      }, state[key] ? onLabel : offLabel);
+      return button;
+    };
+
+    const image = item.image && safeUrl(item.image.url) ? el('figure', { class: 'article-figure' },
+      el('img', { class: 'article-thumb', src: item.image.url, alt: item.title, loading: 'lazy' }),
+      el('figcaption', { class: 'muted' },
+        `Image: ${item.image.artist || item.image.credit || 'see source'}, `,
+        el('a', { href: item.image.licenseUrl, rel: 'noopener', target: '_blank' }, item.image.license), ' · ',
+        el('a', { href: item.image.sourceUrl, rel: 'noopener', target: '_blank' }, 'source'))) : null;
+
+    const reason = why.topics.length > 0
+      ? `Matches ${why.topics.map((topic) => topic.label).join(', ')}`
+      : why.surprise ? 'A surprise from outside your topics' : 'From the shared library';
+    const card = el('article', { class: 'card article-card', 'data-article-id': item.id },
+      el('div', { class: 'article-head' },
+        el('div', {}, el('h3', {}, item.title)),
+        el('span', { class: 'score-pill' }, `${Math.round(why.score * 100)} score`)),
+      image,
+      el('p', { class: 'lede' }, item.summary),
+      el('details', { class: 'why muted' },
+        el('summary', {}, `Why this? ${reason}`),
+        el('ul', {}, why.components.map((part) => (
+          el('li', {}, `${part.name}: ${part.value} × ${part.weight} = ${part.contribution}`)))),
+        why.popularity.percentile === null ? null
+          : el('p', {}, `Read more than ${Math.round(why.popularity.percentile)}% of this library`)),
+      el('div', { class: 'tag-row' },
+        item.collections.map((name) => el('span', { class: 'mini-chip mini-chip-alt' }, name))),
+      el('div', { class: 'button-row' },
+        toggle('like', 'Liked', 'Like', true),
+        toggle('save', 'Saved', 'Save', false),
+        el('button', {
+          class: 'secondary-btn dismiss-button',
+          type: 'button',
+          onclick: () => this.attempt(async () => {
+            await API.setArticle(item.id, 'dismiss', true);
+            card.remove();
+          }),
+        }, 'Not for me'),
+        el('a', {
+          class: 'ghost-link read-button',
+          href: item.url,
+          target: '_blank',
+          rel: 'noopener',
+          onclick: () => { API.sendEvent(item.id, 'opened').catch(() => {}); },
+        }, 'Read source')),
+      el('p', { class: 'muted text-license' }, 'Text from Wikipedia, ',
+        el('a', { href: item.textLicense.url, target: '_blank', rel: 'noopener' }, item.textLicense.name)));
+    this.tracker.watch(card, item.id);
+    return card;
+  }
+
+  async attempt(action) {
+    try {
+      this.hideError('feed-error');
+      await action();
     } catch (error) {
       this.showError('feed-error', error.message);
     }
-  }
-
-  renderPosts(posts) {
-    const container = document.getElementById('feed-container');
-    container.innerHTML = '';
-
-    for (const post of posts) {
-      const article = document.createElement('article');
-      article.className = 'card article-card';
-      article.innerHTML = `
-        <div class="article-head">
-          <div>
-            <p class="eyebrow">Why this showed up</p>
-            <h3>${post.title}</h3>
-          </div>
-          <span class="score-pill">${Math.round(post.scoreBreakdown.final * 100)} score</span>
-        </div>
-        ${post.thumbnail ? `<img class="article-thumb" src="${post.thumbnail}" alt="${post.title}">` : ''}
-        <p class="lede">${post.summary}</p>
-        <p class="muted">${post.explanation.reason}</p>
-        <div class="tag-row">
-          ${post.explanation.matchedTopics.map((topic) => `<span class="mini-chip">${topic}</span>`).join('')}
-          ${post.explanation.collections.map((collection) => `<span class="mini-chip mini-chip-alt">${collection}</span>`).join('')}
-        </div>
-        <div class="button-row">
-          <button class="primary-btn like-button">Like</button>
-          <button class="secondary-btn read-button">Read source</button>
-        </div>
-      `;
-
-      this.articleStartTimes.set(post.id, Date.now());
-
-      article.querySelector('.like-button').addEventListener('click', async () => {
-        try {
-          await API.recordEngagement(post.id, 'like', this.getDwell(post.id));
-          article.querySelector('.like-button').textContent = 'Liked';
-          article.querySelector('.like-button').disabled = true;
-        } catch (error) {
-          this.showError('feed-error', error.message);
-        }
-      });
-
-      article.querySelector('.read-button').addEventListener('click', async () => {
-        try {
-          await API.recordEngagement(post.id, 'click', this.getDwell(post.id));
-          window.open(post.canonicalUrl, '_blank', 'noopener');
-        } catch (error) {
-          this.showError('feed-error', error.message);
-        }
-      });
-
-      container.appendChild(article);
-    }
-  }
-
-  getDwell(id) {
-    const startedAt = this.articleStartTimes.get(id);
-    if (!startedAt) {
-      return 0;
-    }
-    return Math.floor((Date.now() - startedAt) / 1000);
   }
 }
 

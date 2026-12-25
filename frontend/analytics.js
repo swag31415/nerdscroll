@@ -1,146 +1,137 @@
 import { API } from './api.js';
+import { el } from './dom.js';
+
+const byId = (id) => document.getElementById(id);
+
+const metrics = (entries) => el('div', { class: 'metric-grid' }, Object.entries(entries).map(([label, value]) => (
+  el('div', { class: 'metric-card' }, el('span', {}, label), el('strong', {}, String(value))))));
+
+const row = (title, subtitle, ...meta) => el('div', { class: 'table-row' },
+  el('div', {}, el('strong', {}, title), el('p', { class: 'muted' }, subtitle)),
+  el('div', { class: 'table-meta' }, meta.map((text) => el('span', {}, text))));
 
 async function renderUserAnalytics() {
-  const [me, analytics] = await Promise.all([API.me(), API.getUserAnalytics()]);
+  const me = await API.me();
   if (!me.authenticated) {
     window.location.href = 'index.html';
     return;
   }
+  const analytics = await API.getUserAnalytics();
 
-  document.getElementById('user-summary').innerHTML = `
-    <p class="muted">${me.user.email}</p>
-    <div class="metric-grid">
-      <div class="metric-card"><span>Impressions</span><strong>${analytics.summary.impressions}</strong></div>
-      <div class="metric-card"><span>Clicks</span><strong>${analytics.summary.clicks}</strong></div>
-      <div class="metric-card"><span>Likes</span><strong>${analytics.summary.likes}</strong></div>
-    </div>
-    <div class="tag-row">
-      ${analytics.topInterests.map((item) => `<span class="mini-chip">${item.topic} ${item.weight.toFixed(1)}</span>`).join('')}
-    </div>
-  `;
+  byId('user-summary').replaceChildren(
+    el('p', { class: 'muted' }, me.user.email),
+    metrics({ Viewed: analytics.summary.impressions, Clicks: analytics.summary.clicks, Likes: analytics.summary.likes }),
+    el('div', { class: 'tag-row' }, analytics.topInterests.map((item) => (
+      el('span', { class: 'mini-chip' }, `${item.topic} ${item.weight.toFixed(1)}`)))),
+  );
 
-  document.getElementById('recent-recommendations').innerHTML = analytics.recentRecommendations
-    .map((row) => `
-      <div class="table-row">
-        <div>
-          <strong>${row.title}</strong>
-          <p class="muted">${row.explanation.reason || 'No explanation captured'}</p>
-        </div>
-        <div class="table-meta">
-          <span>${Math.round(row.final_score * 100)}</span>
-          <span>${row.clicked ? 'clicked' : 'served'}</span>
-          <span>${row.liked ? 'liked' : ''}</span>
-        </div>
-      </div>
-    `)
-    .join('');
+  byId('recent-recommendations').replaceChildren(...analytics.recentRecommendations.map((entry) => row(
+    entry.title,
+    entry.explanation.matchedTopics?.length ? `Matched ${entry.explanation.matchedTopics.join(', ')}` : entry.explanation.pick || '',
+    String(Math.round(entry.final_score * 100)),
+    entry.clicked ? 'clicked' : 'viewed',
+    entry.liked ? 'liked' : '',
+  )));
 
   if (me.user.role === 'admin') {
-    document.getElementById('admin-panel').classList.remove('hidden');
-    document.getElementById('curation-panel').classList.remove('hidden');
-    await Promise.all([renderAdminOverview(), renderCollections()]);
+    byId('admin-panel').classList.remove('hidden');
+    byId('curation-panel').classList.remove('hidden');
+    await refreshAdmin();
   }
 }
 
+function refreshAdmin() {
+  return Promise.all([renderAdminOverview(), renderCollections()]);
+}
+
 async function renderAdminOverview() {
-  const overview = await API.getAdminOverview();
-  document.getElementById('admin-summary').innerHTML = `
-    <div class="metric-grid">
-      <div class="metric-card"><span>Impressions</span><strong>${overview.funnel.impressions}</strong></div>
-      <div class="metric-card"><span>Clicks</span><strong>${overview.funnel.clicks}</strong></div>
-      <div class="metric-card"><span>Likes</span><strong>${overview.funnel.likes}</strong></div>
-      <div class="metric-card"><span>Collections</span><strong>${overview.inventory.collections}</strong></div>
-      <div class="metric-card"><span>Curated items</span><strong>${overview.inventory.curated_items}</strong></div>
-      <div class="metric-card"><span>Recommendable</span><strong>${overview.inventory.recommendable_items}</strong></div>
-    </div>
-    <div class="stack-list">
-      ${overview.collections.map((row) => `
-        <div class="table-row">
-          <div>
-            <strong>${row.collection_name}</strong>
-            <p class="muted">Clicks ${row.clicks} · Likes ${row.likes}</p>
-          </div>
-          <div class="table-meta"><span>${row.impressions} impressions</span></div>
-        </div>
-      `).join('')}
-    </div>
-  `;
+  const { funnel, inventory, collections } = await API.getAdminOverview();
+  byId('admin-summary').replaceChildren(
+    metrics({
+      Viewed: funnel.impressions, Clicks: funnel.clicks, Likes: funnel.likes,
+      Collections: inventory.collections, 'Curated items': inventory.curated_items, Articles: inventory.articles,
+    }),
+    el('div', { class: 'stack-list' }, collections.map((entry) => row(
+      entry.collection_name, `Clicks ${entry.clicks} · Likes ${entry.likes}`, `${entry.impressions} viewed`))),
+  );
+}
+
+async function attempt(prefix, action) {
+  try {
+    await action();
+  } catch (error) {
+    window.alert(`${prefix}: ${error.message}`);
+  }
+}
+
+/** Ingestion runs in the background, so follow the job for up to two minutes. */
+async function followJob(job, button) {
+  let current = job;
+  for (let tries = 0; tries < 60 && ['queued', 'running'].includes(current.status); tries += 1) {
+    button.textContent = current.error ? 'Waiting for Wikipedia…' : `Loading… ${current.result.linked || 0} so far`;
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    ({ job: current } = await API.getJob(job.id));
+  }
+  if (current.status === 'failed') throw new Error(current.error || 'The job failed');
+  if (current.status === 'done') window.alert(`Added ${current.result.linked || 0} new article(s).`);
+}
+
+function renderCollection(collection) {
+  const submit = el('button', { class: 'secondary-btn', type: 'submit' }, 'Ingest now');
+  return el('div', { class: 'card collection-card' },
+    el('div', { class: 'article-head' },
+      el('div', {}, el('h3', {}, collection.name), el('p', { class: 'muted' }, collection.description || 'No description')),
+      el('span', { class: 'score-pill' }, `${collection.item_count} items`)),
+    el('form', {
+      class: 'stack-form seed-form',
+      onsubmit: (event) => {
+        event.preventDefault();
+        const data = new FormData(event.target);
+        submit.disabled = true;
+        attempt('Wikipedia ingestion failed', async () => {
+          const { job } = await API.addCollectionItem(collection.id, data.get('seedType'), data.get('seedValue'));
+          await followJob(job, submit);
+          await refreshAdmin();
+        }).finally(() => {
+          submit.disabled = false;
+          submit.textContent = 'Ingest now';
+        });
+      },
+    },
+    el('label', {}, 'Seed type', el('select', { name: 'seedType' },
+      el('option', { value: 'article' }, 'Article'), el('option', { value: 'category' }, 'Category'))),
+    el('label', {}, 'Wikipedia title or category',
+      el('input', { name: 'seedValue', required: true, placeholder: 'Machine learning or Category:Machine learning' })),
+    submit),
+    el('button', {
+      class: 'ghost-link publish-toggle',
+      type: 'button',
+      onclick: () => attempt('Could not update collection', async () => {
+        await API.publishCollection(collection.id, !collection.active);
+        await refreshAdmin();
+      }),
+    }, collection.active ? 'Unpublish' : 'Publish'));
 }
 
 async function renderCollections() {
   const { collections } = await API.listCollections();
-  const list = document.getElementById('collection-list');
-  list.innerHTML = collections.map((collection) => `
-    <div class="card collection-card">
-      <div class="article-head">
-        <div>
-          <h3>${collection.name}</h3>
-          <p class="muted">${collection.description || 'No description'}</p>
-        </div>
-        <span class="score-pill">${collection.item_count} items</span>
-      </div>
-      <form class="stack-form seed-form" data-id="${collection.id}">
-        <label>Seed type
-          <select name="seedType">
-            <option value="article">Article</option>
-            <option value="category">Category</option>
-          </select>
-        </label>
-        <label>Wikipedia title or category
-          <input name="seedValue" placeholder="Machine learning or Category:Machine learning">
-        </label>
-        <button class="secondary-btn" type="submit">Ingest now</button>
-      </form>
-      <button class="ghost-link publish-toggle" data-id="${collection.id}" data-active="${collection.active}">
-        ${collection.active ? 'Unpublish' : 'Publish'}
-      </button>
-    </div>
-  `).join('');
-
-  for (const form of list.querySelectorAll('.seed-form')) {
-    form.addEventListener('submit', async (event) => {
-      event.preventDefault();
-      const data = new FormData(form);
-      try {
-        const result = await API.addCollectionItem(
-          form.dataset.id,
-          data.get('seedType'),
-          data.get('seedValue'),
-        );
-        form.querySelector('button').textContent = `Ingested ${result.result.count} item${result.result.count === 1 ? '' : 's'}`;
-        await Promise.all([renderCollections(), renderAdminOverview()]);
-      } catch (error) {
-        window.alert(`Wikipedia ingestion failed: ${error.message}`);
-      }
-    });
-  }
-
-  for (const button of list.querySelectorAll('.publish-toggle')) {
-    button.addEventListener('click', async () => {
-      try {
-        const active = button.dataset.active !== 'true';
-        await API.publishCollection(button.dataset.id, active);
-        await Promise.all([renderCollections(), renderAdminOverview()]);
-      } catch (error) {
-        window.alert(`Could not update collection: ${error.message}`);
-      }
-    });
-  }
+  byId('collection-list').replaceChildren(...collections.map(renderCollection));
 }
 
-document.getElementById('collection-form').addEventListener('submit', async (event) => {
+byId('collection-form').addEventListener('submit', (event) => {
   event.preventDefault();
-  const name = document.getElementById('collection-name').value;
-  const description = document.getElementById('collection-description').value;
-  try {
-    await API.createCollection(name, description);
+  attempt('Could not create collection', async () => {
+    await API.createCollection(byId('collection-name').value, byId('collection-description').value);
     event.target.reset();
-    await Promise.all([renderCollections(), renderAdminOverview()]);
-  } catch (error) {
-    window.alert(`Could not create collection: ${error.message}`);
-  }
+    await refreshAdmin();
+  });
 });
 
+byId('invite-btn').addEventListener('click', () => attempt('Could not create an invite', async () => {
+  const { invite } = await API.createInvite();
+  byId('invite-code').textContent = `${invite.code} (works once, expires ${new Date(invite.expiresAt).toLocaleDateString()}). It is shown only now.`;
+}));
+
 renderUserAnalytics().catch((error) => {
-  document.body.innerHTML = `<div class="page-shell"><p class="error-msg">${error.message}</p></div>`;
+  document.body.replaceChildren(el('div', { class: 'page-shell' }, el('p', { class: 'error-msg' }, error.message)));
 });
