@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
-import { api, type AdminStatus, type Member } from '../api';
+import { api, type AdminStatus, type Invite, type Member } from '../api';
 import { back } from '../router';
 import { complain, me, say } from '../state';
 import { Dialog, ErrorCard, Icon, Loading, useAction, Wordmark } from '../ui';
@@ -34,11 +34,48 @@ function LinkDialog({ member, onClose }: { member: Member; onClose: () => void }
   );
 }
 
+const INVITE: Record<Invite['status'], (invite: Invite) => string> = {
+  active: ({ expiresAt }) => `Unused · until ${shortDate(expiresAt)}`,
+  used: ({ usedAt }) => `Used ${shortDate(usedAt!)}`,
+  revoked: () => 'Revoked',
+  expired: ({ expiresAt }) => `Expired ${shortDate(expiresAt)}`,
+};
+
+/** Only for servers that ask for an invite. The server keeps a hash, so a code can be read once, here. */
+function Invites() {
+  const [invites, setInvites] = useState<Invite[]>([]);
+  const [code, setCode] = useState('');
+  const { busy, error, run } = useAction();
+  const load = async () => setInvites((await api.invites()).invites);
+  useEffect(() => { void run(load); }, []);
+  return (
+    <section class="panel pad">
+      <h2>Invite codes</h2>
+      <p class="note">Each code works once and expires after 14 days.</p>
+      {code && (
+        <>
+          <input class="copy-field mono" readOnly aria-label="New invite code" value={code} onFocus={(event) => event.currentTarget.select()} />
+          <p class="note" role="status">Copy it now. It isn't shown again.</p>
+        </>
+      )}
+      <ul class="members">
+        {invites.map((invite) => (
+          <li key={invite.id}><div><b>{invite.note || `Made ${shortDate(invite.createdAt)}`}</b><small>{INVITE[invite.status](invite)}</small></div>
+            {invite.status === 'active' && <button class="button" aria-label={`Revoke the code made ${shortDate(invite.createdAt)}`} disabled={busy} onClick={() => void run(async () => { await api.revokeInvite(invite.id); await load(); })}>Revoke</button>}</li>
+        ))}
+      </ul>
+      {error && <p class="error-text" role="alert">{error}</p>}
+      <button class="button main" disabled={busy} onClick={() => void run(async () => { setCode((await api.createInvite()).invite.code); await load(); })}>New invite code</button>
+    </section>
+  );
+}
+
 export function Admin() {
   const [status, setStatus] = useState<AdminStatus | null>(null);
   const [members, setMembers] = useState<Member[]>([]);
   const [error, setError] = useState<unknown>(null);
   const [linkFor, setLinkFor] = useState<Member | null>(null);
+  const [inviting, setInviting] = useState(false);
   const retry = useAction();
   const load = () => Promise.all([api.adminStatus(), api.members()]).then(([now, people]) => {
     setStatus(now);
@@ -47,6 +84,7 @@ export function Admin() {
   }, setError);
   useEffect(() => {
     void load();
+    api.registration().then(({ mode }) => setInviting(mode === 'invite'), () => {});
     const timer = setInterval(() => { if (!document.hidden) void load(); }, 10_000);
     return () => clearInterval(timer);
   }, []);
@@ -77,7 +115,7 @@ export function Admin() {
       {status && wikimedia && backup && memberDecks && jobs && (
         <>
           <ul class="figures">
-            <li><b class="mono">{status.articles?.toLocaleString('en') ?? '–'}</b>articles on the shelves</li>
+            <li><b class="mono">{status.articles.toLocaleString('en')}</b>articles on the shelves</li>
             <li><b class="mono">{restocking}</b>{restocking === 1 ? 'deck' : 'decks'} restocking</li>
             <li><b class="mono">{skipped.toLocaleString('en')}</b>articles skipped, all time</li>
             <li><b class={`mono ${!backup.enabled || (backup.lastBackupAt && daysAgo(backup.lastBackupAt) > 1) ? 'bad' : ''}`}>{!backup.enabled ? 'Off' : backup.lastBackupAt
@@ -110,16 +148,19 @@ export function Admin() {
                 {retry.error && <span class="error-text" role="alert">{retry.error}</span>}
               </div>
             </section>
+            <div class="admin-side">
+            {inviting && <Invites />}
             <section class="panel pad">
               <h2>Members</h2>
               <p class="note">{plural(status.memberCount, 'member')}. You can't see what anyone reads. Make a reset link when someone forgets their password.</p>
               <ul class="members">
                 {members.map((member) => (
-                  <li key={member.id}><div><b>{member.email}</b><small>{member.role === 'admin' ? 'Admin' : 'Member'} since {shortDate(member.createdAt)}{member.id === me.value?.id ? ' · you' : ''}</small></div>
+                  <li key={member.id}><div><b>{member.name ?? member.email}</b><small>{member.name ? `${member.email} · ` : ''}{member.role === 'admin' ? 'Admin' : 'Member'} since {shortDate(member.createdAt)}{member.id === me.value?.id ? ' · you' : ''}</small></div>
                     <button class="button" aria-label={`Reset link for ${member.email}`} onClick={() => setLinkFor(member)}>Reset link</button></li>
                 ))}
               </ul>
             </section>
+            </div>
           </div>
         </>
       )}

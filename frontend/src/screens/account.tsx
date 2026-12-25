@@ -46,21 +46,39 @@ function DeleteDialog({ onClose }: { onClose: () => void }) {
   );
 }
 
+function NameDialog({ onClose }: { onClose: () => void }) {
+  const [name, setName] = useState(me.value?.name ?? '');
+  const { busy, error, run } = useAction();
+  return (
+    <Dialog title="Your name" note="Only you and whoever runs this NerdScroll see it." onClose={onClose}>
+      <form onSubmit={(event) => {
+        event.preventDefault();
+        void run(async () => { await api.rename(name.trim()); me.value = { ...me.value!, name: name.trim() || null }; onClose(); say('Name saved'); });
+      }}>
+        <Field label="Name" type="text" autocomplete="name" placeholder="What should we call you?" maxLength={60} value={name} onValue={setName} error={error} />
+        <button class="button main" disabled={busy}>Save name</button>
+        <button type="button" class="button" onClick={onClose}>Cancel</button>
+      </form>
+    </Dialog>
+  );
+}
+
 export function Account() {
-  const [open, setOpen] = useState<'password' | 'delete' | 'offline' | 'everywhere' | ''>('');
+  const [open, setOpen] = useState<'name' | 'password' | 'delete' | 'offline' | 'everywhere' | ''>('');
   const [showEmail, setShowEmail] = useState(false);
   const everywhere = useAction();
   const offline = useAction();
   const user = me.value!;
   const close = () => setOpen('');
   useEffect(() => { void measureOffline(); }, [open]);
-  const since = user.createdAt ? `Member since ${new Date(user.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}` : 'Member';
+  const since = `Member since ${new Date(user.createdAt).toLocaleDateString('en', { month: 'short', year: 'numeric' })}`;
 
   return (
     <div class="screen">
       <Title backTo="tuning">Account</Title>
-      <div class="panel who"><Mascot height={64} /><div><b>{mask(user.email)}</b><small>{since}{user.role === 'admin' ? ' · admin' : ''}</small></div></div>
+      <div class="panel who"><Mascot height={64} /><div><b>{user.name ?? mask(user.email)}</b><small>{since}{user.role === 'admin' ? ' · admin' : ''}</small></div></div>
       <ul class="panel settings">
+        <Row name="Name" note={user.name ? 'Change' : 'Add'} onClick={() => setOpen('name')} />
         <Row name="Email" note={showEmail ? user.email : `${mask(user.email)} · show`} onClick={() => setShowEmail(!showEmail)} />
         <Row name="Password" note="Change" onClick={() => setOpen('password')} />
         <Row name="Cards kept offline" onClick={() => setOpen('offline')}
@@ -75,10 +93,11 @@ export function Account() {
       </ul>
       <section class="about">
         <h2 class="eyebrow mono">About</h2>
-        <p>NerdScroll is inspired by <a href="https://github.com/rebane2001/xikipedia" target="_blank" rel="noreferrer">Xikipedia by rebane2001</a>.</p>
+        <p>NerdScroll grew out of <a href="https://github.com/rebane2001/xikipedia" target="_blank" rel="noreferrer">Xikipedia by rebane2001</a>.</p>
         <p>Articles come from <a href="https://en.wikipedia.org/" target="_blank" rel="noreferrer">Wikipedia</a> and its editors, and photos from <a href="https://commons.wikimedia.org/" target="_blank" rel="noreferrer">Wikimedia Commons</a>, each with its credit and licence. NerdScroll isn't part of the Wikimedia Foundation.</p>
         <p>Set in Archivo, Literata and JetBrains Mono, under the <a href="/fonts/archivo.LICENSE.txt" target="_blank">SIL Open Font License</a>.</p>
       </section>
+      {open === 'name' && <NameDialog onClose={close} />}
       {open === 'password' && <PasswordDialog onClose={close} />}
       {open === 'delete' && <DeleteDialog onClose={close} />}
       {open === 'everywhere' && (

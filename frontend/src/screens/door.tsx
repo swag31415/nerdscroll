@@ -2,22 +2,24 @@ import { useEffect, useState } from 'preact/hooks';
 import { api, ApiError } from '../api';
 import { go } from '../router';
 import { boot, me, say } from '../state';
+import { plural } from '../words';
 import { ErrorCard, Field, Icon, Loading, Mascot, useAction } from '../ui';
 
 /** The screens for people who are not signed in. */
 
-type Mode = 'open' | 'closed';
+type Mode = 'open' | 'invite' | 'closed';
 function useRegistration() {
   const [mode, setMode] = useState<Mode | null>(null);
   const [error, setError] = useState<unknown>(null);
   const load = () => {
     setError(null);
-    // Invites are not offered, so a server left on "invite" is closed as far as this screen goes.
-    api.registration().then(({ mode }) => setMode(mode === 'open' ? 'open' : 'closed'), setError);
+    api.registration().then(({ mode }) => setMode(mode), setError);
   };
   useEffect(load, []);
   return { mode, error, load };
 }
+
+const tryAgain = (seconds: number) => (seconds < 90 ? 'a minute' : plural(Math.ceil(seconds / 60), 'minute'));
 
 async function enter(first: string) {
   await boot();
@@ -52,7 +54,8 @@ export function Welcome() {
       </form>
       <div class="door-links">
         <a href="#/forgot">Forgot password</a>
-        {mode === 'open' && <a class="strong-link" href="#/signup">Create an account</a>}
+        {mode === 'open' && <a class="strong-link" href="#/signup">Create account</a>}
+        {mode === 'invite' && <a class="strong-link" href="#/signup">I have an invite code</a>}
         {mode === 'closed' && <span>Sign-ups are closed</span>}
       </div>
     </main>
@@ -61,24 +64,28 @@ export function Welcome() {
 
 export function SignUp() {
   const { mode, error: failed, load } = useRegistration();
+  const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
-  const [emailError, setEmailError] = useState('');
+  const [code, setCode] = useState('');
+  const [wrong, setWrong] = useState<{ email?: string; password?: string; code?: string }>({});
   const { busy, error, run } = useAction();
   const submit = () => run(async () => {
-    setEmailError('');
+    setWrong({});
     try {
-      await api.register(email.trim(), password);
+      await api.register({ name: name.trim() || undefined, email: email.trim(), password, ...(mode === 'invite' ? { inviteCode: code } : {}) });
     } catch (problem) {
-      if (problem instanceof ApiError && problem.code === 'EMAIL_ALREADY_EXISTS') {
-        setEmailError('That email already has an account. Sign in instead.');
-        return;
-      }
-      if (problem instanceof ApiError && problem.code === 'REGISTRATION_CLOSED') load();
+      if (!(problem instanceof ApiError)) throw problem;
+      if (problem.code === 'EMAIL_ALREADY_EXISTS') return setWrong({ email: 'That email already has an account. Sign in instead.' });
+      if (problem.code === 'WEAK_PASSWORD') return setWrong({ password: problem.message });
+      if (problem.code === 'INVITE_INVALID') return setWrong({ code: "That code doesn't work. It may be used or out of date. Ask for a new one." });
+      if (problem.code === 'RATE_LIMITED') throw new Error(`Too many tries from here. Wait ${tryAgain(problem.retryAfter)}, then try again.`);
+      if (problem.code === 'REGISTRATION_CLOSED') load();
       throw problem;
     }
     await enter('start');
   });
+  const complete = /^\S+@\S+\.\S+$/.test(email.trim()) && password.length >= 8 && (mode !== 'invite' || code.trim() !== '');
   return (
     <main class="door">
       <Back />
@@ -91,14 +98,17 @@ export function SignUp() {
           <a class="button main bottom" href="#/welcome">Sign in</a>
         </>
       )}
-      {mode === 'open' && (
+      {(mode === 'open' || mode === 'invite') && (
         <>
-          <Heading title="Come on in">Make an account and the scroll will start stocking a shelf for you.</Heading>
+          <Heading title="Come on in">{mode === 'open' ? 'Make an account and the scroll will start stocking a shelf for you.' : 'NerdScroll is invite-only. Enter the code you were given.'}</Heading>
           <form onSubmit={(event) => { event.preventDefault(); void submit(); }}>
-            <Field label="Email" type="email" autocomplete="username" placeholder="you@example.com" required value={email} onValue={setEmail} error={emailError} />
-            <Field label="Password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minLength={8} maxLength={1024} required value={password} onValue={setPassword} />
+            {mode === 'invite' && <Field label="Invite code" type="text" autocomplete="off" maxLength={100} required value={code} onValue={setCode} error={wrong.code} />}
+            <Field label="Your name (optional)" type="text" autocomplete="name" placeholder="What should we call you?" maxLength={60} value={name} onValue={setName} />
+            <Field label="Email" type="email" autocomplete="username" placeholder="you@example.com" required value={email} onValue={setEmail} error={wrong.email} />
+            <Field label="Password" type="password" autocomplete="new-password" placeholder="At least 8 characters" minLength={8} maxLength={1024} required value={password} onValue={setPassword}
+              error={wrong.password} hint={password.length > 0 && password.length < 8 ? `Too short: ${8 - password.length} more to go` : undefined} />
             {error && <p class="error-text" role="alert">{error}</p>}
-            <button class="button main bottom" disabled={busy || !/^\S+@\S+\.\S+$/.test(email.trim()) || password.length < 8}>{busy ? 'Creating…' : 'Create account'}</button>
+            <button class="button main bottom" disabled={busy || !complete}>{busy ? 'Creating…' : 'Create account'}</button>
           </form>
           <p class="fine centre">Your reading stays private. Other members never see what you save or read.</p>
         </>

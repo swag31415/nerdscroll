@@ -1,6 +1,6 @@
 /** The HTTP contract is docs/api.md. Text from the API is plain text; JSX escapes it. */
 
-export type User = { id: string; email: string; role: 'user' | 'admin'; hasOnboarding: boolean; createdAt?: string };
+export type User = { id: string; email: string; role: 'user' | 'admin'; hasOnboarding: boolean; name: string | null; createdAt: string };
 
 export type Photo = {
   url: string; width: number | null; height: number | null; license: string; licenseUrl: string | null;
@@ -64,7 +64,7 @@ export type Stats = { seen: number; saved: number; read: number };
 
 export type Skips = Partial<Record<string, number>>;
 export type AdminStatus = {
-  articles?: number; skippedLast24h?: number | null;
+  articles: number;
   restock: {
     jobs: { queued: number; running: number; failed: number };
     starterDecks: Array<{ key: string; label: string; status: Deck['status']; done: number; total: number; skipped: Skips }>;
@@ -74,7 +74,8 @@ export type AdminStatus = {
   backups: { enabled: boolean; lastBackupAt: string | null };
   memberCount: number;
 };
-export type Member = { id: string; email: string; role: 'user' | 'admin'; createdAt: string };
+export type Invite = { id: string; note: string; createdAt: string; expiresAt: string; usedAt: string | null; status: 'active' | 'used' | 'revoked' | 'expired' };
+export type Member = { id: string; email: string; name?: string | null; role: 'user' | 'admin'; createdAt: string };
 export type Job = { id: string; type: string; status: string; error: string | null };
 
 export class ApiError extends Error {
@@ -116,11 +117,12 @@ type ActionResult = { articleId: string; state: ArticleState; mutes?: Mute[] };
 export const api = {
   me: () => get<{ authenticated: boolean; user: User | null }>('/me'),
   registration: () => get<{ mode: 'open' | 'invite' | 'closed' }>('/auth/registration'),
-  register: (email: string, password: string) => request('POST', '/auth/register', { email, password }),
+  register: (fields: { name?: string; email: string; password: string; inviteCode?: string }) => request('POST', '/auth/register', fields),
   login: (email: string, password: string) => request('POST', '/auth/login', { email, password }),
   logout: () => request('POST', '/auth/logout'),
   resetPassword: (token: string, newPassword: string) => request('POST', '/auth/reset', { token, newPassword }),
   changePassword: (currentPassword: string, newPassword: string) => request('PUT', '/me/password', { currentPassword, newPassword }),
+  rename: (name: string) => request('PATCH', '/me', { name }),
   signOutEverywhere: () => request('POST', '/me/sign-out-everywhere'),
   deleteAccount: (password: string) => request('DELETE', '/me', { password }),
   stats: (since: string) => get<Stats>('/me/stats', { since }),
@@ -158,5 +160,8 @@ export const api = {
   jobs: () => get<{ jobs: Job[] }>('/admin/jobs'),
   retryJob: (jobId: string) => request('POST', `/admin/jobs/${id(jobId)}/retry`),
   members: () => get<{ members: Member[] }>('/admin/members'),
+  invites: () => get<{ invites: Invite[] }>('/admin/invites'),
+  createInvite: () => request<{ invite: { id: string; code: string; expiresAt: string } }>('POST', '/admin/invites', {}),
+  revokeInvite: (inviteId: string) => request('DELETE', `/admin/invites/${id(inviteId)}`),
   resetLink: (memberId: string) => request<{ resetLink: { path: string; expiresAt: string } }>('POST', `/admin/members/${id(memberId)}/reset-link`),
 };

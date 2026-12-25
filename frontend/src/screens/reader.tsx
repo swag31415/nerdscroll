@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import { api, ApiError, type Reader as ReaderData } from '../api';
 import { LeadPhoto, photoCredit, Quality, SaveButton } from '../card';
 import { addAsNext, findCard } from '../feed';
@@ -112,6 +112,13 @@ function useLinkHold(onHold: (title: string) => void, ready: boolean) {
 /** The server allows only safe tags here (docs/api.md), and the page's CSP blocks inline script as well. */
 function Section({ index, level, title, html }: { index: number; level: number; title: string; html: string }) {
   const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    // Wikipedia puts lead pictures before the first sentence. The lead photo is already above, so begin with words.
+    const box = ref.current;
+    const words = index === 0 && box?.querySelector(':scope > p');
+    if (!box || !words) return;
+    words.after(...[...box.children].filter((node) => node.matches('figure') && node.compareDocumentPosition(words) & Node.DOCUMENT_POSITION_FOLLOWING));
+  }, [html]);
   useEffect(() => {
     for (const wide of ref.current?.querySelectorAll<HTMLElement>('table, math[display="block"]') ?? []) {
       if (wide.scrollWidth > wide.clientWidth) wide.tabIndex = 0; // Scrollable by keyboard.

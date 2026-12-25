@@ -123,7 +123,7 @@ export function Loading({ children = 'Fetching from the shelves…' }: { childre
 
 type FieldProps = {
   label: string; hint?: string; error?: string; value: string; onValue: (value: string) => void;
-  type: 'email' | 'password'; autocomplete: string; placeholder?: string; required?: boolean; minLength?: number; maxLength?: number;
+  type: 'text' | 'email' | 'password'; autocomplete: string; placeholder?: string; required?: boolean; minLength?: number; maxLength?: number;
 };
 export function Field({ label, hint, error, value, onValue, ...input }: FieldProps) {
   const id = useId();

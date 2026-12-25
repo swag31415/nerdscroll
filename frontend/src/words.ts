@@ -113,7 +113,7 @@ export const sum = (terms: Term[]) => (
 
 /** Popularity is a public figure for context. It is never part of the score. */
 export function readership(percentile: number | null) {
-  if (percentile === null) return "Wikipedia has no page-view figure for it.";
+  if (percentile === null) return "There's no page-view figure for it yet.";
   const text = percentile < 50
     ? `Read by fewer people than ${Math.min(99, 100 - percentile)}% of English Wikipedia articles`
     : `Read by more people than ${percentile}% of English Wikipedia articles`;
