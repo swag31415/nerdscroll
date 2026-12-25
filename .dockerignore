@@ -1,0 +1,13 @@
+# Databases, backups and secrets must never enter the build context.
+**/node_modules
+**/*.sqlite*
+**/.env*
+.git
+.pilot-data
+.pilot-backups
+data
+backups
+backend/data
+backend/tests
+backend/test-results
+docs

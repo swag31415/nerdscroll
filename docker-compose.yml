@@ -6,26 +6,48 @@ services:
       context: .
       dockerfile: backend/Dockerfile
     ports:
-      - "${PILOT_PORT:-3090}:3000"
+      # Local only. Trusting CF-Connecting-IP depends on nothing but the tunnel
+      # (and this machine) being able to reach the port.
+      - "127.0.0.1:${PILOT_PORT:-3090}:3000"
     environment:
-      - REDIS_URL=redis://redis:6379
-      - SQLITE_PATH=/app/pilot-data/nerdscroll.sqlite
-      - FRONTEND_ORIGIN=http://localhost:3090
-      - PORT=3000
       - NODE_ENV=production
-      - ADMIN_EMAILS=${ADMIN_EMAILS:?Set ADMIN_EMAILS to the existing pilot admin email before starting}
+      - PORT=3000
+      - SQLITE_PATH=/app/pilot-data/nerdscroll.sqlite
+      - REDIS_URL=redis://redis:6379
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      - FRONTEND_ORIGIN=${FRONTEND_ORIGIN:-http://localhost:3090}
+      - ADMIN_EMAILS=${ADMIN_EMAILS:?Set ADMIN_EMAILS to the existing admin address}
+      - REGISTRATION_MODE=${REGISTRATION_MODE:-invite}
+      - COOKIE_SECURE=${COOKIE_SECURE:-true}
+      - TRUSTED_CLIENT_IP_HEADER=${TRUSTED_CLIENT_IP_HEADER-cf-connecting-ip}
+      - WIKIMEDIA_CONTACT=${WIKIMEDIA_CONTACT:-}
+      - WIKIMEDIA_REQUESTS_PER_MINUTE=${WIKIMEDIA_REQUESTS_PER_MINUTE:-}
+      - STARTER_SEED_ARTICLES=${STARTER_SEED_ARTICLES:-20}
       - CATEGORY_SEED_FETCH_LIMIT=${CATEGORY_SEED_FETCH_LIMIT:-30}
+      # Nightly backups are off until this is set, e.g. to /app/backups.
+      - BACKUP_DIR=${BACKUP_DIR:-}
+      - BACKUP_HOUR_UTC=${BACKUP_HOUR_UTC:-9}
+      - BACKUP_KEEP=${BACKUP_KEEP:-14}
     volumes:
       - ${PILOT_DATA_DIR:-./.pilot-data}:/app/pilot-data
+      - ${BACKUP_HOST_DIR:-./.pilot-backups}:/app/backups
     depends_on:
       - redis
     restart: unless-stopped
 
   redis:
     image: redis:7-alpine
-    command: redis-server --maxmemory 256mb --maxmemory-policy volatile-lru --save 60 1000
+    environment:
+      - REDIS_PASSWORD=${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+      - REDISCLI_AUTH=${REDIS_PASSWORD:?Set REDIS_PASSWORD}
+    # The password goes through stdin, so it is not in the process list.
+    command:
+      - sh
+      - -c
+      - |
+        printf 'requirepass "%s"\nmaxmemory 256mb\nmaxmemory-policy volatile-lru\ndir /data\nsave 60 1000\n' "$$REDIS_PASSWORD" | redis-server -
     ports:
-      - "${REDIS_PORT:-6390}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6390}:6379"
     volumes:
       - redis-data:/data
     restart: unless-stopped
