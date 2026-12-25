@@ -160,7 +160,7 @@ describe('sessions', () => {
     db.query(`insert into users (id, email, password_hash, role) values ('u1', ?, ?, 'admin')`).run(ADMIN, hash);
     const result = await login('Admin@Example.com', PASSWORD);
     const me = await call('/api/me', { cookie: cookies(result) });
-    expect(me.json).toEqual({ authenticated: true, user: { id: 'u1', email: ADMIN, role: 'admin', hasOnboarding: false } });
+    expect(me.json).toEqual({ authenticated: true, user: { id: 'u1', email: ADMIN, role: 'admin', createdAt: expect.any(String), hasOnboarding: false } });
     expect(scalar('select count(*) from trusted_devices')).toBe(1);
   });
 

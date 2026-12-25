@@ -3,6 +3,7 @@ import { db, nowIso, toJson } from '../utils/db';
 import { ApiError, invalid } from '../utils/http';
 import { ELIGIBLE } from './ingestion';
 import { PRIORITY } from './jobs';
+import { activeMutes } from './mutes';
 import { nicheFloor } from './popularity';
 import { loadTaste } from './taste';
 import { findOrCreateTopic, parseTopic, requestArticles, restockStatus, topUp, type Topic } from './topics';
@@ -184,6 +185,7 @@ export function refillDecks(userId: string, sessionId: string) {
  */
 export function learnedTopics(userId: string) {
   const known = new Set(getDecks(userId).flatMap((deck) => [deck.topicLabel.toLowerCase(), deck.label.toLowerCase()]));
+  for (const category of activeMutes(userId).categories) known.add(category);
   return [...loadTaste(userId).liked.values()]
     .filter((interest) => !known.has(interest.label.toLowerCase()))
     .map((interest) => ({

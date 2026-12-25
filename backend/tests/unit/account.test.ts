@@ -65,6 +65,7 @@ describe('export and deletion', () => {
   async function activeReader(email: string, topic: string) {
     const account = await reader(email);
     await call('/api/decks', { cookie: account.cookie, body: { key: topic } });
+    await call('/api/preferences', { method: 'PATCH', cookie: account.cookie, body: { wildRate: 0 } }); // The first card must be from this deck.
     await drainJobs();
     const [item] = (await call('/api/feed?count=1', { cookie: account.cookie })).json.items;
     await call(`/api/articles/${item.id}/save`, { method: 'PUT', cookie: account.cookie });

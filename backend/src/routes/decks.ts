@@ -1,10 +1,13 @@
 import { Hono, type Context } from 'hono';
 import { requireAuth } from '../middleware/auth';
-import { addDeck, DECK_WEIGHT, describeDecks, getWildRate, learnedTopics, MAX_DECKS, removeDeck, requireDeck, updateDeck } from '../services/decks';
-import { listMutes, mute, MUTE_DAYS, unmute, unmuteDeck } from '../services/mutes';
+import { addDeck, DECK_WEIGHT, describeDecks, getDecks, getWildRate, learnedTopics, MAX_DECKS, removeDeck, requireDeck, updateDeck } from '../services/decks';
+import { listMutes, mute, MUTE_DAYS, unmute, unmuteCategory, unmuteDeck } from '../services/mutes';
 import { nicheFloor } from '../services/popularity';
 import { enforce } from '../services/rateLimit';
+import { parseTopic } from '../services/topics';
 import { ApiError, invalid, numberField, readJson, stringField } from '../utils/http';
+
+const MAX_MUTES = 100;
 
 const decks = new Hono();
 
@@ -73,6 +76,21 @@ decks.put('/:id/mute', async (c) => {
 decks.delete('/:id/mute', (c) => {
   const { id: userId } = requireAuth(c);
   unmuteDeck(userId, requireDeck(userId, c.req.param('id')).id);
+  return reply(c, userId);
+});
+
+/** Mutes a learned topic, or a deck by its key. */
+decks.post('/mutes', async (c) => {
+  const { id: userId } = requireAuth(c);
+  const body = await readJson(c);
+  const days = body.days === undefined ? MUTE_DAYS : numberField(body, 'days', 1, 90);
+  const { key, kind, value } = parseTopic(body.key);
+  const deck = getDecks(userId).find((entry) => entry.key === key);
+  if (!deck && kind !== 'category') throw invalid('key must be one of your decks or start with category:');
+  if (deck) unmuteDeck(userId, deck.id);
+  else unmuteCategory(userId, value); // Setting a shorter time must also work.
+  if (listMutes(userId).length >= MAX_MUTES) throw new ApiError(409, 'MUTE_LIMIT', `You can mute at most ${MAX_MUTES} topics`);
+  mute(userId, deck ? { topicId: deck.id } : { category: value }, days);
   return reply(c, userId);
 });
 

@@ -144,10 +144,10 @@ export function logoutSession(sessionId: string | null) {
 export function getCurrentUser(request: Request): AuthenticatedUser | null {
   const sessionId = readSessionId(request);
   if (!sessionId) return null;
-  const user = db.query<{ id: string; email: string; role: UserRole; topics: number }, [string, string]>(`
-    select u.id, u.email, u.role, (select count(*) from user_topics ut where ut.user_id = u.id) as topics
+  const user = db.query<{ id: string; email: string; role: UserRole; created_at: string; topics: number }, [string, string]>(`
+    select u.id, u.email, u.role, u.created_at, (select count(*) from user_topics ut where ut.user_id = u.id) as topics
     from sessions s join users u on u.id = s.user_id
     where s.id = ? and s.expires_at > ?
   `).get(sessionId, nowIso());
-  return user && { id: user.id, email: user.email, role: user.role, hasOnboarding: user.topics > 0 };
+  return user && { id: user.id, email: user.email, role: user.role, createdAt: user.created_at, hasOnboarding: user.topics > 0 };
 }

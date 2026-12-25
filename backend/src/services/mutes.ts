@@ -45,6 +45,10 @@ export function unmuteDeck(userId: string, topicId: string) {
   return db.query('delete from mutes where user_id = ? and topic_id = ?').run(userId, topicId).changes > 0;
 }
 
+export function unmuteCategory(userId: string, category: string) {
+  db.query('delete from mutes where user_id = ? and category = ?').run(userId, category);
+}
+
 export function removeMutesCausedBy(userId: string, articleId: string) {
   db.query('delete from mutes where user_id = ? and article_id = ?').run(userId, articleId);
 }

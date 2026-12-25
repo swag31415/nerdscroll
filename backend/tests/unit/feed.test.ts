@@ -242,6 +242,49 @@ describe('learning', () => {
   });
 });
 
+test('resetting what the feed learned keeps saves, history and decks', async () => {
+  const { cookie } = await readyReader();
+  const items = (await feed(cookie, 4)).json.items;
+  const [a, b, c, d] = items.map((item: any) => item.id);
+  await put(cookie, `/api/articles/${a}/save`);
+  await read(cookie, b, 120_000);
+  await put(cookie, `/api/articles/${c}/dismiss`);
+  await put(cookie, `/api/articles/${d}/dismiss`, { reason: 'too_niche' });
+  await Bun.sleep(2);
+  expect((await call('/api/me/reset-learning', { method: 'POST', cookie })).json.learningSince).toBeString();
+  const learned = async () => (await call('/api/analytics/me/summary', { cookie })).json.topInterests;
+  expect(await learned()).toEqual([]);
+  const settings = (await call('/api/decks', { cookie })).json;
+  expect(settings.nicheFloor).toBeNull();
+  expect(settings.decks).toHaveLength(2);
+  expect((await feed(cookie)).json.items.flatMap((item: any) => item.why.terms).some((term: any) => ['interest', 'passed'].includes(term.key))).toBe(false);
+  expect((await call('/api/me/saved', { cookie })).json).toMatchObject({ total: 1, items: [{ id: a }] });
+  await Bun.sleep(2);
+  await read(cookie, b, 10_000, 'short-new-visit');
+  expect(await learned()).toEqual([]);
+  await read(cookie, b, 40_000, 'long-new-visit');
+  expect((await learned()).length).toBeGreaterThan(0);
+});
+
+test('history says how a card was dealt and why it was dismissed; stats count since a moment', async () => {
+  const { cookie } = await readyReader();
+  const before = new Date(Date.now() - 1000).toISOString();
+  const [a, b, c] = (await feed(cookie, 3)).json.items;
+  expect(a.readMinutes).toBe(7);
+  for (const { id } of [a, b, c]) await call('/api/feed/events', { cookie, body: { events: [viewed(id)] } });
+  await put(cookie, `/api/articles/${a.id}/dismiss`, { reason: 'known' });
+  await put(cookie, `/api/articles/${b.id}/dismiss`);
+  await put(cookie, `/api/articles/${c.id}/save`);
+  const items = (await call('/api/me/history', { cookie })).json.items;
+  const row = (id: string) => items.find((item: any) => item.id === id);
+  expect(row(a.id)).toMatchObject({ kind: 'deck', deck: { id: a.why.deal.deck.id, label: a.why.deal.deck.label }, dismissReason: 'known' });
+  expect([row(b.id).dismissReason, row(c.id).dismissReason]).toEqual(['', null]);
+  const stats = async (since: string) => (await call(`/api/me/stats?since=${encodeURIComponent(since)}`, { cookie })).json;
+  expect(await stats(before)).toEqual({ seen: 3, saved: 1, read: 0 });
+  expect(await stats('2999-01-01T00:00:00-05:00')).toEqual({ seen: 0, saved: 0, read: 0 });
+  expect((await stats('yesterday-ish')).code).toBe('INVALID_INPUT');
+});
+
 describe('"not for me"', () => {
   const dismiss = (cookie: string, id: string, reason?: string) => put(cookie, `/api/articles/${id}/dismiss`, reason && { reason });
 

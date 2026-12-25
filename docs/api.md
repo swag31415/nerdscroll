@@ -65,7 +65,7 @@ fields are always `http` or `https`. The only HTML is `sections[].html` in the [
 Public. Never an error when signed out.
 
 ```json
-{ "authenticated": true, "user": { "id": "…", "email": "reader@example.com", "role": "user", "hasOnboarding": true } }
+{ "authenticated": true, "user": { "id": "…", "email": "reader@example.com", "role": "user", "createdAt": "…", "hasOnboarding": true } }
 ```
 
 Signed out: `{ "authenticated": false, "user": null }`. `hasOnboarding` is true when the reader follows at least one topic.
@@ -99,6 +99,7 @@ Always `{ "success": true }`.
 |---|---|---|
 | `PUT /api/me/password` | `{ currentPassword, newPassword }` | Changes the password. Every other sign-in and remembered device ends; this one stays |
 | `POST /api/me/sign-out-everywhere` | | Ends every sign-in, this one too |
+| `POST /api/me/reset-learning` | | Returns `{ learningSince }`. Earlier saves, reads and dismissals stop shaping the score, learned topics and `nicheFloor`. Saves, history, decks and mutes stay |
 | `GET /api/me/export` | | Everything stored about the reader, as a JSON download. 10 an hour |
 | `DELETE /api/me` | `{ password }` | Deletes the account, its history, its own topics and articles only it had. No undo |
 | `POST /api/auth/reset` | `{ token, newPassword }` | Sets a password from a reset link and ends every sign-in. Public. Does not sign in |
@@ -195,6 +196,7 @@ hour, together with the preference routes below.
 | `DELETE /api/decks/:id` | | Stops following it |
 | `PUT /api/decks/:id/mute` | `{ days? }` | Mutes for 1-90 days, 7 by default |
 | `DELETE /api/decks/:id/mute` | | Unmutes |
+| `POST /api/decks/mutes` | `{ key, days? }` | Mutes a learned topic (`category:…`), or one of the reader's decks by key. 409 `MUTE_LIMIT` at 100 |
 | `DELETE /api/decks/mutes/:id` | | Ends any entry in `mutes` |
 
 For "more like this" on a card, use `why.deal.deck`. If the card was a wild card, `POST` that deck's `key` instead: the reader does
@@ -212,7 +214,7 @@ Topics the reader keeps returning to but has no deck for. "Make this a deck" is 
 ```
 
 They are Wikipedia categories shared by at least two articles the reader saved or read. Hidden, maintenance and over-specific
-categories (births, alumni, years, long names) are left out.
+categories (births, alumni, years, long names) are left out, and so are muted ones.
 
 ### Preferences
 
@@ -322,6 +324,7 @@ timer while the tab is hidden or the reader is idle. An article counts as read o
   "categories": ["Quantum mechanics"],
   "collections": ["Staff picks"],
   "grade": "GA",
+  "readMinutes": 38,
   "popularity": { "percentile": 98, "monthlyViews": 51221, "checkedAt": "2026-12-25T18:20:00.000000Z" },
   "addedAt": "2026-12-25T18:18:32.000000Z",
   "state": { "viewed": false, "opened": false, "liked": false, "saved": false, "dismissed": false, "read": false, "readMs": 0 }
@@ -331,6 +334,8 @@ timer while the tab is hidden or the reader is idle. An article counts as read o
 - `image` is null when there is none or its licence is unknown. In an image, `width`, `height`, `licenseUrl`, `artist`, `credit`
   and `sourceUrl` can each be null. Show the credit and licence wherever the image appears.
 - `grade` is Wikipedia's own rating: `FA`, `FL`, `GA`, `A`, `B`, `C`, `List`, `Start`, `Stub`, or null when unrated.
+- `readMinutes` is an estimate from the length of the article's source, or null when unknown. The reader's own figure counts words, so the
+  two differ.
 - `categories` holds up to five Wikipedia categories. `collections` names the published collections it is in.
 - `monthlyViews` is reader views over the trailing 30 days, checked every 30 days.
 
@@ -447,13 +452,22 @@ Text is cached for a day. Fetching is limited to 30 articles a minute per reader
 | `deck` | A deck `id` |
 | `count`, `cursor` | 20 by default. Keep the other parameters the same while paging |
 
-Items are article objects plus `savedAt` and `decks: [{ id, label }]`. `nextCursor` is null on the last page.
+`total` counts every match for `q` and `deck`, not just this page. Items are article objects plus `savedAt` and `decks: [{ id, label }]`. `nextCursor` is null on the last page.
 
 `POST /api/me/saved/remove` with `{ "articleIds": [1-200 ids] }` unsaves them and returns `{ "removed": [ids that were saved] }`.
 
 ### `GET /api/me/history`
 
-Seen cards, latest first, as article objects plus `viewedAt`.
+Seen cards, latest first, as article objects plus:
+
+- `viewedAt`
+- `kind` and `deck: { id, label }`, as in `why.deal`. Both are null if it was never dealt as a card
+- `dismissReason`: null when not dismissed, `""` when dismissed without a reason
+
+### `GET /api/me/stats?since=2026-12-25T00:00:00-05:00`
+
+`{ "seen": 14, "saved": 3, "read": 2 }`: articles first seen, saved and still saved, and first read since then. Send the reader's own midnight,
+URL-encoded.
 
 ### `GET /api/feed/offline?count=50`
 
@@ -515,11 +529,12 @@ An invite `code` is shown once and stored only as a hash. It works for one regis
   },
   "wikimedia": { "paused": false, "requestsLastMinute": 4, "requestsPerMinute": 120, "contactConfigured": true, "pausedUntil": null, "lastLimitedAt": null },
   "backups": { "enabled": true, "lastBackupAt": "…" },
+  "articles": 1840,
   "memberCount": 4
 }
 ```
 
-Skip reasons are `stub`, `no_summary`, `disambiguation` and `missing`. Members' own decks are one total on purpose: with a few
+`articles` counts what can appear in feeds. `skipped` is a running total since the deck began, not a recent count. Skip reasons are `stub`, `no_summary`, `disambiguation` and `missing`. Members' own decks are one total on purpose: with a few
 members, a row per deck would hint at who reads what.
 
 ## Health

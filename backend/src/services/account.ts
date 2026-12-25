@@ -4,6 +4,7 @@ import { ApiError, invalid } from '../utils/http';
 import { parseJsonValue } from '../utils/json';
 import { hashToken, normalizeEmail, randomToken } from './auth';
 import { getWildRate } from './decks';
+import { learningSince } from './taste';
 import { enforce, refund } from './rateLimit';
 
 const RESET_HOURS = 24;
@@ -95,6 +96,7 @@ export function exportAccount(userId: string) {
     exportedAt: nowIso(),
     account: rows('select email, role, created_at as createdAt, last_active_at as lastActiveAt from users where id = ?')[0],
     wildRate: getWildRate(userId),
+    learningSince: learningSince(userId) || null,
     decks: rows(`
       select t.key, coalesce(ut.label, t.label) as label, ut.weight, ut.created_at as createdAt
       from user_topics ut join topics t on t.id = ut.topic_id where ut.user_id = ? order by ut.rowid

@@ -1,10 +1,12 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../middleware/auth';
 import { changePassword, deleteAccount, exportAccount, signOutEverywhere } from '../services/account';
-import { listHistory, listSaved, SAVED_SORT_NAMES, unsaveMany, type SavedSort } from '../services/articles';
+import { countActivity, listHistory, listSaved, SAVED_SORT_NAMES, unsaveMany, type SavedSort } from '../services/articles';
 import { deviceIsTrusted, trustDevice } from '../services/auth';
 import { enforce } from '../services/rateLimit';
+import { resetLearning } from '../services/taste';
 import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie } from '../utils/auth';
+import { toIsoTimestamp } from '../utils/db';
 import { countParam, invalid, readJson, type JsonObject } from '../utils/http';
 
 const me = new Hono();
@@ -71,6 +73,16 @@ me.post('/saved/remove', async (c) => {
   }
   return c.json({ removed: unsaveMany(id, articleIds) });
 });
+
+me.get('/stats', (c) => {
+  const { id } = requireAuth(c);
+  const since = new Date(c.req.query('since') || '');
+  if (Number.isNaN(since.getTime())) throw invalid('since must be an ISO 8601 time');
+  return c.json(countActivity(id, toIsoTimestamp(since)));
+});
+
+/** Saves, history and decks stay. */
+me.post('/reset-learning', (c) => c.json({ learningSince: resetLearning(requireAuth(c).id) }));
 
 me.get('/history', (c) => c.json(listHistory(requireAuth(c).id, countParam(c, 20), c.req.query('cursor'))));
 
