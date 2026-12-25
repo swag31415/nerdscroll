@@ -161,7 +161,10 @@ export function startFakeWikimedia(port = 0) {
       };
     }
     if (params.get('prop') === 'imageinfo') {
+      // Asked about one file, Wikimedia also walks its old versions, one per request.
+      const oneFile = !(params.get('titles') || '').includes('|');
       return {
+        ...(oneFile ? { continue: { iistart: '2010-01-20T15:26:39Z', continue: '||' } } : {}),
         query: {
           pages: (params.get('titles') || '').split('|').map((title) => {
             const id = Number(/(\d+)\.png$/.exec(title)?.[1]);
