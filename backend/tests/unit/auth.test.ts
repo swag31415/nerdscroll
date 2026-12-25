@@ -15,8 +15,11 @@ const login = (email: string, password: string, options: { cookie?: string; head
 );
 
 describe('registration', () => {
-  test('defaults to invite-only, and an invite works exactly once', async () => {
-    expect(loadConfig({}).registrationMode).toBe('invite');
+  test('is closed by default', () => {
+    expect(loadConfig({}).registrationMode).toBe('closed');
+  });
+
+  test('in invite mode, an invite works exactly once', async () => {
     const { cookie } = await adminCookie();
     const { invite } = (await call('/api/admin/invites', { cookie, body: { note: 'friend' } })).json;
     expect(scalar('select code_hash from invites')).not.toContain(invite.code);

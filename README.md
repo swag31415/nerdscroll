@@ -9,6 +9,8 @@ why it is there.
 - **Frontend**: static vanilla JS, served by the backend
 - **Source**: the Wikipedia Action API
 
+Originally derived from [Xikipedia](https://github.com/rebane2001/xikipedia) by rebane2001.
+
 The full HTTP contract is in [docs/api.md](docs/api.md). `IMPLEMENTATION_PLAN.md` describes an earlier Redis-only prototype and is
 kept for history.
 
@@ -49,7 +51,7 @@ mount, so SQLite can truncate a log the app is still using. Run commands inside 
 | `REDIS_PASSWORD` | none; Compose requires it | Redis password. Use letters and digits |
 | `WIKIMEDIA_CONTACT` | none | A URL or address for the `User-Agent`, sent to Wikimedia with every request |
 | `WIKIMEDIA_REQUESTS_PER_MINUTE` | 120 with a contact, 8 without | Wikimedia allows 200 and 10 |
-| `REGISTRATION_MODE` | `invite` | `open`, `invite` or `closed` |
+| `REGISTRATION_MODE` | `closed` | `open`, `invite` or `closed` |
 | `COOKIE_SECURE` | true in production | See above |
 | `TRUSTED_CLIENT_IP_HEADER` | none; `cf-connecting-ip` in Compose | Header holding the client address, believed only from a local peer |
 | `SQLITE_PATH` | `./data/nerdscroll.sqlite` | Database file |
@@ -85,7 +87,8 @@ Every Wikimedia call shares one per-minute budget with at most three connections
 
 ## Accounts
 
-Registration needs an invite code by default. Admins make them, and they expire after 14 days. The app sends no email. When someone
+Registration is closed by default. `REGISTRATION_MODE=open` lets anyone sign up. `invite` asks for a code, which admins make and which
+expires after 14 days. The app sends no email. When someone
 forgets their password, an admin makes a one-time reset link and passes it on. An admin who is locked out makes one on the server:
 
 ```bash
