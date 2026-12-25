@@ -1,6 +1,7 @@
 import type { Context, Next } from 'hono';
 import { getCurrentUser } from '../services/auth';
 import type { AuthenticatedUser } from '../types';
+import { ApiError } from '../utils/http';
 
 declare module 'hono' {
   interface ContextVariableMap {
@@ -9,27 +10,19 @@ declare module 'hono' {
 }
 
 export async function authMiddleware(c: Context, next: Next) {
-  const user = await getCurrentUser(c.req.raw);
-  c.set('user', user);
+  c.set('user', getCurrentUser(c.req.raw));
   await next();
 }
 
+/** The only source of a user id in routes; request input never names a user. */
 export function requireAuth(c: Context) {
   const user = c.get('user');
-  if (!user) {
-    c.status(401);
-    return c.json({ error: 'Authentication required', code: 'AUTH_REQUIRED' });
-  }
-
+  if (!user) throw new ApiError(401, 'AUTH_REQUIRED', 'Authentication required');
   return user;
 }
 
 export function requireAdmin(c: Context) {
   const user = requireAuth(c);
-  if (!(user instanceof Response) && user.role !== 'admin') {
-    c.status(403);
-    return c.json({ error: 'Admin access required', code: 'ADMIN_REQUIRED' });
-  }
-
+  if (user.role !== 'admin') throw new ApiError(403, 'ADMIN_REQUIRED', 'Admin access required');
   return user;
 }

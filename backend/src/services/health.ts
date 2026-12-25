@@ -1,43 +1,26 @@
-import { env } from '../config';
-import { wikipediaQueue } from './wikipedia';
-import { redis } from '../utils/redis';
 import { db } from '../utils/db';
-import { logger } from '../utils/logger';
+import { redis } from '../utils/redis';
+import { jobCounts } from './jobs';
+import { upstreamState } from './wikipedia';
 
+/** Makes no outside call. Only a broken database makes the service unhealthy. */
 export async function getSystemHealth() {
-  let redisOk = false;
-  let databaseOk = false;
-  let wikipediaOk = false;
-
+  let database = false;
+  let jobs = null;
   try {
-    await redis.ping();
-    redisOk = true;
-  } catch (error) {
-    logger.error('Redis health check failed', error);
+    db.query('select 1').get();
+    jobs = jobCounts();
+    database = true;
+  } catch {
+    // Reported below.
   }
-
-  try {
-    db.query('select 1 as ok').get();
-    databaseOk = true;
-  } catch (error) {
-    logger.error('Database health check failed', error);
-  }
-
-  try {
-    const response = await fetch('https://en.wikipedia.org/wiki/Special:Random');
-    wikipediaOk = response.ok;
-  } catch (error) {
-    logger.error('Wikipedia health check failed', error);
-  }
-
+  const redisOk = await redis.ping().then(() => true, () => false);
   return {
-    status: redisOk && databaseOk && wikipediaOk ? 'ok' : 'degraded',
+    status: !database ? 'error' : redisOk ? 'ok' : 'degraded',
+    database,
     redis: redisOk,
-    database: databaseOk,
-    databaseOk,
-    wikipedia: wikipediaOk,
-    queueSize: wikipediaQueue.size,
-    uptime: process.uptime(),
-    frontendOrigin: env.frontendOrigin,
+    jobs,
+    wikimedia: upstreamState(),
+    uptimeSeconds: Math.floor(process.uptime()),
   };
 }

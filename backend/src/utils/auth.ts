@@ -1,39 +1,36 @@
 import type { Context } from 'hono';
-import { deleteCookie, setCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { parse } from 'hono/utils/cookie';
 import { env } from '../config';
+
+const DEVICE_COOKIE = 'nerdscroll_device';
+const DEVICE_TTL_SECONDS = 365 * 24 * 60 * 60;
 
 export function sessionExpiryDate() {
   return new Date(Date.now() + env.sessionTtlHours * 60 * 60 * 1000);
 }
 
 export function readSessionId(request: Request) {
-  const cookieHeader = request.headers.get('cookie');
-  if (!cookieHeader) {
-    return null;
-  }
+  return parse(request.headers.get('cookie') || '', env.sessionCookieName)[env.sessionCookieName] || null;
+}
 
-  const cookies = cookieHeader.split(';').map((entry) => entry.trim());
-  for (const cookie of cookies) {
-    if (cookie.startsWith(`${env.sessionCookieName}=`)) {
-      return decodeURIComponent(cookie.slice(env.sessionCookieName.length + 1));
-    }
-  }
-
-  return null;
+function cookieOptions() {
+  return { httpOnly: true, sameSite: 'Lax', secure: env.cookieSecure, path: '/' } as const;
 }
 
 export function setSessionCookie(c: Context, sessionId: string, expiresAt: Date) {
-  setCookie(c, env.sessionCookieName, sessionId, {
-    httpOnly: true,
-    sameSite: 'Lax',
-    secure: false,
-    path: '/',
-    expires: expiresAt,
-  });
+  setCookie(c, env.sessionCookieName, sessionId, { ...cookieOptions(), expires: expiresAt });
 }
 
 export function clearSessionCookie(c: Context) {
-  deleteCookie(c, env.sessionCookieName, {
-    path: '/',
-  });
+  deleteCookie(c, env.sessionCookieName, cookieOptions());
+}
+
+/** Only relaxes login limits for this browser. It never signs anyone in. */
+export function setDeviceCookie(c: Context, token: string) {
+  setCookie(c, DEVICE_COOKIE, token, { ...cookieOptions(), path: '/api', maxAge: DEVICE_TTL_SECONDS });
+}
+
+export function readDeviceToken(c: Context) {
+  return getCookie(c, DEVICE_COOKIE);
 }

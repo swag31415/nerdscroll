@@ -1,122 +1,149 @@
 import { env } from '../config';
+import type { AuthenticatedUser, UserRole } from '../types';
 import { readSessionId, sessionExpiryDate } from '../utils/auth';
 import { db, nowIso, toIsoTimestamp } from '../utils/db';
-import { parseJsonValue } from '../utils/json';
-import type { AuthenticatedUser, UserRole } from '../types';
+import { ApiError } from '../utils/http';
+import { consumeInvite, inviteIsValid } from './invites';
+import { enforce, refund, type Limit } from './rateLimit';
 
-function normalizeEmail(email: string) {
+const QUARTER_HOUR = 15 * 60;
+const HOUR = 60 * 60;
+const DEVICES_PER_USER = 10;
+
+export function normalizeEmail(email: string) {
   return email.trim().toLowerCase();
 }
 
-function roleForEmail(email: string): UserRole {
-  return env.adminEmails.includes(normalizeEmail(email)) ? 'admin' : 'user';
+export function isEmail(email: string) {
+  return email.length <= 254 && /^[^\s@<>"']+@[^\s@<>"']+\.[^\s@<>"']+$/.test(email);
 }
 
-export async function registerUser(email: string, password: string) {
-  const normalizedEmail = normalizeEmail(email);
-  const existing = db.query<{ id: string }, [string]>(`
-    select id from users where email = ?
-  `).all(normalizedEmail);
-  if (existing.length > 0) {
-    throw new Error('EMAIL_ALREADY_EXISTS');
-  }
+// --- Accounts -----------------------------------------------------------------
 
+function insertUser(email: string, passwordHash: string, role: UserRole) {
   const id = crypto.randomUUID();
-  const passwordHash = await Bun.password.hash(password);
-  const role = roleForEmail(normalizedEmail);
+  const inserted = db.query('insert into users (id, email, password_hash, role) values (?, ?, ?, ?) on conflict (email) do nothing')
+    .run(id, email, passwordHash, role).changes > 0;
+  if (!inserted) return null;
+  db.query('insert into user_profiles (user_id) values (?)').run(id);
+  return id;
+}
 
-  db.transaction(() => {
-    db.query(`
-      insert into users (id, email, password_hash, role)
-      values (?, ?, ?, ?)
-    `).run(id, normalizedEmail, passwordHash, role);
-    db.query(`
-      insert into user_profiles (user_id)
-      values (?)
-    `).run(id);
+const emailTaken = () => new ApiError(409, 'EMAIL_ALREADY_EXISTS', 'This email cannot be registered');
+const inviteInvalid = () => new ApiError(403, 'INVITE_INVALID', 'This invite code is not valid');
+
+export async function registerUser(input: { email: string; password: string; inviteCode: string; client: string }) {
+  if (env.registrationMode === 'closed') throw new ApiError(403, 'REGISTRATION_CLOSED', 'Registration is closed');
+  enforce({ key: `register:${input.client}`, max: 10, windowSeconds: HOUR });
+
+  const byInvite = env.registrationMode === 'invite';
+  // Checked before the email, so strangers cannot probe which accounts exist.
+  if (byInvite && !inviteIsValid(input.inviteCode)) throw inviteInvalid();
+  const email = normalizeEmail(input.email);
+  // Reserved addresses are created only on the server (scripts/create-admin.ts).
+  // The answer matches an existing account, so it does not reveal the difference.
+  if (env.adminEmails.includes(email) || db.query('select 1 from users where email = ?').get(email)) throw emailTaken();
+
+  const passwordHash = await Bun.password.hash(input.password);
+  const userId = db.transaction(() => {
+    const id = insertUser(email, passwordHash, 'user');
+    if (!id) throw emailTaken();
+    if (byInvite && !consumeInvite(input.inviteCode, id)) throw inviteInvalid();
+    return id;
   })();
-
-  return createSession(id);
+  return { ...createSession(userId), deviceToken: trustDevice(userId) };
 }
 
-export async function loginUser(email: string, password: string) {
-  const normalizedEmail = normalizeEmail(email);
-  const user = db.query<{
-    id: string;
-    email: string;
-    password_hash: string;
-    role: UserRole;
-    onboarding_topics: unknown;
-  }, [string]>(`
-    select u.id, u.email, u.password_hash, u.role, p.onboarding_topics
-    from users u
-    left join user_profiles p on p.user_id = u.id
-    where u.email = ?
-    limit 1
-  `).get(normalizedEmail);
-
-  if (!user) {
-    throw new Error('INVALID_CREDENTIALS');
-  }
-
-  const valid = await Bun.password.verify(password, user.password_hash);
-  if (!valid) {
-    throw new Error('INVALID_CREDENTIALS');
-  }
-
-  db.query(`update users set last_active_at = ? where id = ?`).run(nowIso(), user.id);
-  return createSession(user.id);
+/** For the server-side script only; there is no route to this. */
+export async function createAdmin(email: string, password: string) {
+  const normalized = normalizeEmail(email);
+  if (!env.adminEmails.includes(normalized)) throw new Error('The address must be listed in ADMIN_EMAILS');
+  if (password.length < 8) throw new Error('The password needs at least 8 characters');
+  const passwordHash = await Bun.password.hash(password);
+  const id = db.transaction(() => insertUser(normalized, passwordHash, 'admin'))();
+  if (!id) throw new Error('An account with this address already exists');
+  return id;
 }
 
-export async function logoutSession(sessionId: string | null) {
-  if (!sessionId) {
-    return;
-  }
+// --- Trusted devices -------------------------------------------------------------
 
-  db.query(`delete from sessions where id = ?`).run(sessionId);
+function hashToken(token: string) {
+  return new Bun.CryptoHasher('sha256').update(token).digest('hex');
 }
 
-async function createSession(userId: string) {
+export function trustDevice(userId: string) {
+  const token = Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+  db.transaction(() => {
+    db.query('insert into trusted_devices (token_hash, user_id) values (?, ?)').run(hashToken(token), userId);
+    db.query(`
+      delete from trusted_devices where user_id = ? and token_hash not in (
+        select token_hash from trusted_devices where user_id = ? order by created_at desc, rowid desc limit ${DEVICES_PER_USER}
+      )
+    `).run(userId, userId);
+  })();
+  return token;
+}
+
+export function deviceIsTrusted(userId: string, token: string | undefined) {
+  return Boolean(token) && db.query('select 1 from trusted_devices where token_hash = ? and user_id = ?').get(hashToken(token!), userId) !== null;
+}
+
+// --- Login ---------------------------------------------------------------------------
+
+let decoyHash: Promise<string> | null = null;
+
+/**
+ * Guessing is limited per client, per client and account, and per account. The
+ * account-wide limit alone would let anyone lock out the owner, so a browser
+ * that has signed in before carries a device token and gets its own limit.
+ */
+export async function loginUser(input: { email: string; password: string; client: string; deviceToken?: string }) {
+  const email = normalizeEmail(input.email);
+  const user = db.query<{ id: string; password_hash: string }, [string]>('select id, password_hash from users where email = ?').get(email);
+  const trusted = user !== null && deviceIsTrusted(user.id, input.deviceToken);
+  const limits: Limit[] = trusted
+    ? [{ key: `login:device:${hashToken(input.deviceToken!)}`, max: 10, windowSeconds: QUARTER_HOUR }]
+    : [
+      { key: `login:pair:${input.client}:${email}`, max: 5, windowSeconds: QUARTER_HOUR },
+      { key: `login:client:${input.client}`, max: 20, windowSeconds: QUARTER_HOUR },
+      { key: `login:account:${email}`, max: 50, windowSeconds: HOUR },
+    ];
+  // Charged before the slow hash check, so parallel guesses cannot slip through.
+  enforce(...limits);
+
+  // Unknown accounts do the same work, so timing does not reveal them.
+  decoyHash ??= Bun.password.hash(crypto.randomUUID());
+  const valid = await Bun.password.verify(input.password, user?.password_hash ?? await decoyHash);
+  if (!user || !valid) throw new ApiError(401, 'INVALID_CREDENTIALS', 'Invalid credentials');
+
+  // Undo only this attempt. Clearing the counters would let someone reset the
+  // client limit by signing in to their own account between guesses.
+  limits.forEach(refund);
+  db.query('update users set last_active_at = ? where id = ?').run(nowIso(), user.id);
+  return { ...createSession(user.id), deviceToken: trusted ? null : trustDevice(user.id) };
+}
+
+// --- Sessions ---------------------------------------------------------------------------
+
+function createSession(userId: string) {
   const sessionId = crypto.randomUUID();
   const expiresAt = sessionExpiryDate();
-
-  db.query(`
-    insert into sessions (id, user_id, expires_at, created_at)
-    values (?, ?, ?, ?)
-  `).run(sessionId, userId, toIsoTimestamp(expiresAt), nowIso());
-
+  db.query('insert into sessions (id, user_id, expires_at, created_at) values (?, ?, ?, ?)')
+    .run(sessionId, userId, toIsoTimestamp(expiresAt), nowIso());
   return { sessionId, expiresAt };
 }
 
-export async function getCurrentUser(request: Request): Promise<AuthenticatedUser | null> {
+export function logoutSession(sessionId: string | null) {
+  if (sessionId) db.query('delete from sessions where id = ?').run(sessionId);
+}
+
+export function getCurrentUser(request: Request): AuthenticatedUser | null {
   const sessionId = readSessionId(request);
-  if (!sessionId) {
-    return null;
-  }
-
-  const user = db.query<{
-    id: string;
-    email: string;
-    role: UserRole;
-    onboarding_topics: string;
-  }, [string, string]>(`
-    select u.id, u.email, u.role, coalesce(p.onboarding_topics, '[]') as onboarding_topics
-    from sessions s
-    join users u on u.id = s.user_id
-    left join user_profiles p on p.user_id = u.id
-    where s.id = ?
-      and s.expires_at > ?
-    limit 1
+  if (!sessionId) return null;
+  const user = db.query<{ id: string; email: string; role: UserRole; topics: number }, [string, string]>(`
+    select u.id, u.email, u.role, (select count(*) from user_topics ut where ut.user_id = u.id) as topics
+    from sessions s join users u on u.id = s.user_id
+    where s.id = ? and s.expires_at > ?
   `).get(sessionId, nowIso());
-
-  if (!user) {
-    return null;
-  }
-
-  return {
-    id: user.id,
-    email: user.email,
-    role: user.role,
-    hasOnboarding: parseJsonValue<string[]>(user.onboarding_topics, []).length > 0,
-  };
+  return user && { id: user.id, email: user.email, role: user.role, hasOnboarding: user.topics > 0 };
 }
