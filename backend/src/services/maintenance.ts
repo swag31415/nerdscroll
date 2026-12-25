@@ -5,7 +5,7 @@ import { db, toIsoTimestamp } from '../utils/db';
 import { logger } from '../utils/logger';
 import { backupName, createBackup } from './backup';
 import { refreshArticles, refreshIsDue, refreshViews, viewsAreDue } from './ingestion';
-import { enqueueJob, PRIORITY, registerJob } from './jobs';
+import { enqueueJob, latestJob, PRIORITY, registerJob } from './jobs';
 
 registerJob('refresh_articles', refreshArticles);
 registerJob('refresh_views', refreshViews);
@@ -31,11 +31,18 @@ export function backUpIfDue(now = new Date()) {
   return path;
 }
 
-function tick() {
+/** After a job has used up its retries, wait an hour before starting over. */
+function enqueueUnlessFailing(type: string, priority: number) {
+  const job = latestJob(type);
+  if (job?.status === 'failed' && Date.parse(job.updated_at) > Date.now() - 3_600_000) return;
+  enqueueJob(type, type, {}, priority);
+}
+
+export function tick() {
   for (const step of [
     cleanUp,
-    () => refreshIsDue() && enqueueJob('refresh_articles', 'refresh_articles', {}, PRIORITY.refresh),
-    () => viewsAreDue() && enqueueJob('refresh_views', 'refresh_views', {}, PRIORITY.pageviews),
+    () => refreshIsDue() && enqueueUnlessFailing('refresh_articles', PRIORITY.refresh),
+    () => viewsAreDue() && enqueueUnlessFailing('refresh_views', PRIORITY.pageviews),
     backUpIfDue,
   ]) {
     try {

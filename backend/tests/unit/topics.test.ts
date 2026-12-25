@@ -3,6 +3,7 @@ import { claimForTest, crashForTest } from './jobControls';
 import { STARTER_TOPICS } from '../../src/services/starterTopics';
 import { recoverJobs, runNextJob } from '../../src/services/jobs';
 import { recomputePercentiles, refreshArticles, refreshViews } from '../../src/services/ingestion';
+import { tick } from '../../src/services/maintenance';
 import { parseTopic, seedStarterTopics } from '../../src/services/topics';
 import { db } from '../../src/utils/db';
 import { adminCookie, call, drainJobs, reader, resetDatabase, scalar } from '../helpers';
@@ -193,6 +194,19 @@ describe('repair and popularity', () => {
     expect(scalar('select popularity_percentile from content_items where id = 20')).toBe(97.5);
     expect(scalar('select popularity_percentile from content_items where id = 500')).toBeNull();
     expect(scalar('select popularity_percentile from content_items where id = 501')).toBeNull();
+  });
+
+  test('maintenance queues due work once and rests after repeated failure', () => {
+    db.run(`insert into content_items (id, wikipedia_page_id, title, canonical_url, summary) values ('98', 98, 't', 'u', 's')`);
+    tick();
+    tick();
+    expect(scalar('select count(*) from jobs')).toBe(2); // Repair and view counts.
+    db.run(`update jobs set status = 'failed'`);
+    tick();
+    expect(scalar('select count(*) from jobs')).toBe(2);
+    db.run(`update jobs set updated_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-2 hours')`);
+    tick();
+    expect(scalar(`select count(*) from jobs where status = 'queued'`)).toBe(2);
   });
 
   test('view counts are fetched once and marked as checked', async () => {
