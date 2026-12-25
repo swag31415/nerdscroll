@@ -19,7 +19,7 @@ function useRegistration() {
   return { mode, error, load };
 }
 
-const tryAgain = (seconds: number) => (seconds < 90 ? 'a minute' : plural(Math.ceil(seconds / 60), 'minute'));
+const tryAgain = (seconds: number) => (seconds < 90 ? 'a minute' : seconds < 5400 ? plural(Math.ceil(seconds / 60), 'minute') : plural(Math.ceil(seconds / 3600), 'hour'));
 
 async function enter(first: string) {
   await boot();
@@ -79,7 +79,7 @@ export function SignUp() {
       if (problem.code === 'EMAIL_ALREADY_EXISTS') return setWrong({ email: 'That email already has an account. Sign in instead.' });
       if (problem.code === 'WEAK_PASSWORD') return setWrong({ password: problem.message });
       if (problem.code === 'INVITE_INVALID') return setWrong({ code: "That code doesn't work. It may be used or out of date. Ask for a new one." });
-      if (problem.code === 'RATE_LIMITED') throw new Error(`Too many tries from here. Wait ${tryAgain(problem.retryAfter)}, then try again.`);
+      if (problem.code === 'RATE_LIMITED') throw new Error(`Too many sign-ups right now. Wait ${tryAgain(problem.retryAfter)}, then try again.`);
       if (problem.code === 'REGISTRATION_CLOSED') load();
       throw problem;
     }

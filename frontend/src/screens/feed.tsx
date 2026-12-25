@@ -39,10 +39,15 @@ function useViewed(id: string) {
 
 const cardNode = (id: string) => document.getElementById(`card-${id}`);
 
+/** While a key press scrolls to a card, that card is current, whatever passes by on the way. */
+const steering = { until: 0 };
+addEventListener('scrollend', () => { steering.until = 0; });
+
 function show(id: string) {
   const node = cardNode(id);
   if (!node) return;
   currentId.value = id;
+  steering.until = performance.now() + 1000;
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
   node.scrollIntoView({ block: 'start', behavior: calm ? 'instant' : 'smooth' });
   node.focus({ preventScroll: true });
@@ -180,6 +185,7 @@ export function Feed() {
     let frame = 0;
     const update = () => {
       frame = 0;
+      if (performance.now() < steering.until) return;
       const line = innerHeight * 0.35;
       for (const slot of column.current?.querySelectorAll<HTMLElement>('.slot') ?? []) {
         const { top, bottom } = slot.getBoundingClientRect();

@@ -62,7 +62,7 @@ test('refusals at sign-up say what to do', async ({ page, errors }) => {
     if ((await answer).status() === 429) break;
     await expect(create).toBeEnabled();
   }
-  await expect(page.getByRole('alert')).toContainText(/Too many tries from here\. Wait .*minute/);
+  await expect(page.getByRole('alert')).toContainText(/Too many sign-ups right now\. Wait .*(minute|hour)/);
 });
 
 test('a wrong password says so', async ({ page, errors }) => {

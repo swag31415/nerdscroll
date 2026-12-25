@@ -17,7 +17,6 @@ export function Tuning() {
 
   const load = () => {
     setError(null);
-    touched.current = false;
     // A slow answer must not move a slider the reader has already moved.
     loadDecks().then(({ wildRate }) => { if (!touched.current) setRate(wildRate); }, setError);
   };
@@ -39,6 +38,7 @@ export function Tuning() {
         void redeal();
       } catch (problem) {
         complain(problem);
+        touched.current = false;
         load();
       }
     }, 400);

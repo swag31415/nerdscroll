@@ -70,6 +70,10 @@ test.describe('keyboard', () => {
     await page.keyboard.press('k');
     await expect.poll(focused).toBe(`card-${ids[0]}`);
     await expect(page.locator(`#card-${ids[0]}`)).toBeInViewport();
+    // Quick presses count one card each, even while the page is still moving.
+    for (const key of ['j', 'j', 'j', 'k', 'k', 'j', 'k', 'k']) await page.keyboard.press(key);
+    await expect.poll(focused).toBe(`card-${ids[0]}`);
+    await expect(page.locator(`#card-${ids[0]}`)).toBeInViewport();
     await page.keyboard.press('s');
     await expect(slot(page, ids[0]).getByRole('button', { name: 'Saved' })).toBeVisible();
     await page.keyboard.press('u');
