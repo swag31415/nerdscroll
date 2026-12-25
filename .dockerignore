@@ -10,4 +10,5 @@ backups
 backend/data
 backend/tests
 backend/test-results
+frontend/dist
 docs

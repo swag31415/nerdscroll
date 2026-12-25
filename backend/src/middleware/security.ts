@@ -10,13 +10,17 @@ export const limitBody = bodyLimit({
   onError: () => { throw new ApiError(413, 'BODY_TOO_LARGE', 'Body is larger than 64 KB'); },
 });
 
+/** Thumbnails, and formulas as images. */
+const WIKIMEDIA = ['https://*.wikimedia.org', 'https://wikimedia.org'];
+
 export const headers = secureHeaders({
   contentSecurityPolicy: {
     defaultSrc: ["'self'"],
-    imgSrc: ["'self'", 'data:', 'https://*.wikimedia.org', 'https://wikimedia.org'], // Thumbnails, and formulas as images.
-    styleSrc: ["'self'", "'unsafe-inline'"],
+    imgSrc: ["'self'", ...WIKIMEDIA],
+    connectSrc: ["'self'", ...WIKIMEDIA], // The page keeps copies of card photos for offline use.
     objectSrc: ["'none'"],
     baseUri: ["'none'"],
+    formAction: ["'self'"],
     frameAncestors: ["'none'"],
   },
   strictTransportSecurity: false, // The TLS edge owns this header.

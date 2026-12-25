@@ -46,8 +46,15 @@ app.route('/api/analytics', analytics);
 app.route('/api/admin', admin);
 app.all('/api/*', (c) => c.json({ error: 'Not found', code: 'NOT_FOUND' }, 404));
 
-// One origin for the frontend and API keeps cookies simple.
-app.use('/*', serveStatic({ root: '../frontend' }));
+// One origin for the frontend and API keeps cookies simple. File names under
+// /assets carry a hash, and fonts never change; browsers and the tunnel's edge
+// must check everything else again, or readers would keep an old app.
+app.use('/*', serveStatic({
+  root: '../frontend/dist',
+  onFound: (path, c) => {
+    c.header('Cache-Control', /\/(assets|fonts)\//.test(path) ? 'public, max-age=31536000, immutable' : 'no-cache');
+  },
+}));
 
 app.notFound((c) => c.json({ error: 'Not found', code: 'NOT_FOUND' }, 404));
 
