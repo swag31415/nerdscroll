@@ -1,183 +1,171 @@
 import { beforeEach, describe, expect, test } from 'bun:test';
-import server from '../../src/index';
-import { loadServedTopicCounts } from '../../src/services/recommender';
-import { db, nowIso, toJson } from '../../src/utils/db';
+import { app } from '../../src/app';
+import { db } from '../../src/utils/db';
+import { adminCookie, call, drainJobs, reader, resetDatabase, scalar } from '../helpers';
+import { wikimedia } from '../setup';
 
-const TABLES = [
-  'recommendation_impressions', 'user_events', 'seed_collection_items', 'seed_collections',
-  'content_features', 'content_items', 'sessions', 'user_profiles', 'users',
-];
+beforeEach(resetDatabase);
 
-function clearTables() {
-  for (const table of TABLES) {
-    db.run(`delete from ${table}`);
-  }
-}
+describe('access and input', () => {
+  const PUBLIC = new Set(['/api/health', '/api/me', '/api/auth/registration', '/api/auth/register', '/api/auth/login', '/api/auth/logout', '/api/auth/reset']);
+  const routes = [...new Map(app.routes
+    .filter((route) => route.path.startsWith('/api/') && !route.path.includes('*') && route.method !== 'ALL')
+    .map((route) => [`${route.method} ${route.path}`, route])).values()];
 
-async function call(path: string, init: RequestInit & { cookie?: string } = {}) {
-  const headers = new Headers(init.headers);
-  if (init.cookie) headers.set('cookie', init.cookie);
-  if (init.body) headers.set('content-type', 'application/json');
-  return server.fetch(new Request(`http://localhost${path}`, { ...init, headers }));
-}
-
-async function register(email: string, password = 'correct-horse') {
-  const response = await call('/api/auth/register', { method: 'POST', body: JSON.stringify({ email, password }) });
-  expect(response.status).toBe(200);
-  return sessionCookie(response);
-}
-
-function sessionCookie(response: Response) {
-  const header = response.headers.get('set-cookie') || '';
-  return header.split(';')[0];
-}
-
-function userId(email: string) {
-  return (db.query('select id from users where email = ?').get(email) as { id: string }).id;
-}
-
-function seedContent(adminId: string) {
-  const now = nowIso();
-  db.query(`insert into content_items (id, wikipedia_page_id, title, canonical_url, summary, quality_score, fetched_at, last_refreshed_at)
-            values ('233488', 233488, 'Machine learning', 'https://en.wikipedia.org/?curid=233488', 'ML summary', 0.85, ?, ?)`).run(now, now);
-  db.query(`insert into content_features (content_item_id, topics, keywords, collections, recency_score, quality_score)
-            values ('233488', ?, ?, ?, 1, 0.85)`).run(toJson(['machine learning', 'data science']), toJson(['learning']), toJson(['AI']));
-  db.query(`insert into seed_collections (id, name, active, created_by) values ('sc1', 'AI', 1, ?)`).run(adminId);
-  db.query(`insert into seed_collection_items (id, collection_id, content_item_id, seed_type, seed_value, created_by)
-            values ('sci1', 'sc1', '233488', 'article', 'Machine learning', ?)`).run(adminId);
-}
-
-beforeEach(clearTables);
-
-describe('auth and session lifecycle', () => {
-  test('register, login, me, logout, and expired sessions', async () => {
-    await register('Admin@Example.com');
-    expect((await call('/api/auth/register', { method: 'POST', body: JSON.stringify({ email: 'admin@example.com', password: 'correct-horse' }) })).status).toBe(409);
-
-    expect((await call('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'admin@example.com', password: 'wrong-pass' }) })).status).toBe(401);
-    const login = await call('/api/auth/login', { method: 'POST', body: JSON.stringify({ email: 'admin@example.com', password: 'correct-horse' }) });
-    expect(login.status).toBe(200);
-    const cookie = sessionCookie(login);
-
-    const me = await (await call('/api/me', { cookie })).json();
-    expect(me).toMatchObject({ authenticated: true, user: { email: 'admin@example.com', role: 'admin', hasOnboarding: false } });
-
-    const sessionId = decodeURIComponent(cookie.split('=')[1]);
-    db.query('update sessions set expires_at = ? where id = ?').run('2000-01-01T00:00:00.000000Z', sessionId);
-    expect((await (await call('/api/me', { cookie })).json()).authenticated).toBe(false);
-    db.query('update sessions set expires_at = ? where id = ?').run('2999-01-01T00:00:00.000000Z', sessionId);
-
-    await call('/api/auth/logout', { method: 'POST', cookie });
-    expect(db.query('select count(*) as n from sessions where id = ?').get(sessionId)).toEqual({ n: 0 });
-    expect((await (await call('/api/me', { cookie })).json()).authenticated).toBe(false);
+  test('every non-public route needs a session, and admin routes need an admin', async () => {
+    const { cookie } = await reader('a@example.com');
+    const checked = routes.filter((route) => !PUBLIC.has(route.path) || (route.path === '/api/me' && route.method !== 'GET'));
+    expect(checked.length).toBeGreaterThan(50);
+    for (const { method, path } of checked) {
+      const body = method === 'GET' ? undefined : {};
+      const url = path.replace(':id', 'x');
+      expect([url, (await call(url, { method, body })).status]).toEqual([url, 401]);
+      if (path.includes('/admin/')) expect([url, (await call(url, { method, body, cookie })).status]).toEqual([url, 403]);
+    }
   });
 
-  test('argon2id hash with the snapshot parameters verifies and rejects safely', async () => {
-    const hash = await Bun.password.hash('correct-horse', { algorithm: 'argon2id', memoryCost: 65536, timeCost: 2 });
-    expect(hash).toContain('$argon2id$v=19$m=65536,t=2,p=1$');
-    expect(await Bun.password.verify('correct-horse', hash)).toBe(true);
-    expect(await Bun.password.verify('wrong-pass', hash)).toBe(false);
+  test('malformed input is always a 4xx', async () => {
+    const { cookie } = await adminCookie();
+    const writes = routes.filter((route) => ['POST', 'PUT', 'PATCH'].includes(route.method) && !/logout|sign-out|reset-learning/.test(route.path));
+    const bodies = ['{', '[]', 'null', '"x"', '{"email":{},"password":[],"name":{},"topics":[{}],"topic":{},"events":[null],"active":"yes","wildRate":"1","key":7,"weight":"x","adjust":"x","label":{},"days":"x","articleIds":[1],"token":1,"newPassword":2,"currentPassword":[],"seedType":1,"expiresInDays":"x","reason":{}}'];
+    for (const { method, path } of writes) {
+      for (const body of bodies) {
+        const { status } = await call(path.replace(':id', 'x'), { method, body, cookie });
+        expect([path, body, status >= 400 && status < 500]).toEqual([path, body, !/like|save$|\/retry/.test(path) || status !== 200]);
+      }
+    }
+    expect((await call('/api/auth/login', { method: 'POST', body: 'x', headers: { 'content-type': 'text/plain' } })).status).toBe(415);
+    expect((await call('/api/auth/login', { body: { email: 'a'.repeat(70_000), password: 'x' } })).status).toBe(413);
+  });
+
+  test('writes from other origins are refused, even from a sibling subdomain', async () => {
+    const { cookie } = await adminCookie();
+    for (const site of ['cross-site', 'same-site']) {
+      const headers = { 'sec-fetch-site': site, origin: 'https://evil.example.com' };
+      expect((await call('/api/auth/logout', { method: 'POST', cookie, headers })).json.code).toBe('CROSS_ORIGIN');
+    }
+    expect((await call('/api/auth/logout', { method: 'POST', cookie, headers: { 'sec-fetch-site': 'same-origin' } })).status).toBe(200);
+  });
+
+  test('responses carry security headers and are not cached', async () => {
+    const { headers } = await call('/api/me');
+    expect(headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(headers.get('cache-control')).toBe('no-store');
+    expect((await call('/api/nope')).json.code).toBe('NOT_FOUND');
+  });
+
+  test('health reports state without calling Wikipedia', async () => {
+    const { status, json } = await call('/api/health');
+    expect(status).toBe(200);
+    expect(json).toMatchObject({ status: 'degraded', database: true, redis: false });
+    expect(wikimedia.requests).toHaveLength(0);
   });
 });
 
-describe('recommendations and analytics', () => {
-  test('feed persists single-encoded impressions and engagement updates them', async () => {
-    const cookie = await register('admin@example.com');
-    const adminId = userId('admin@example.com');
-    seedContent(adminId);
+describe('collections', () => {
+  test('duplicate names, missing collections and unknown seeds have clear errors', async () => {
+    const { cookie } = await adminCookie();
+    const create = () => call('/api/admin/collections', { cookie, body: { name: 'Law' } });
+    const { json: { collection } } = await create();
+    expect((await create()).json.code).toBe('COLLECTION_NAME_TAKEN');
+    expect((await call('/api/admin/collections/nope/publish', { cookie, body: { active: true } })).status).toBe(404);
+    const add = (id: string, seedType: string, seedValue: string) => call(`/api/admin/collections/${id}/items`, { cookie, body: { seedType, seedValue } });
+    expect((await add('nope', 'category', 'Roman law')).json.code).toBe('COLLECTION_NOT_FOUND');
+    expect((await add(collection.id, 'category', 'Category:Missing')).json.code).toBe('CATEGORY_NOT_FOUND');
+    expect((await add(collection.id, 'article', 'Missing')).json.code).toBe('ARTICLE_NOT_FOUND');
+    wikimedia.failures.push(new Response('', { status: 500 }));
+    expect((await add(collection.id, 'article', 'Article 5')).json.code).toBe('WIKIPEDIA_UNAVAILABLE');
+  });
 
-    const onboarding = await call('/api/preferences/onboarding', {
-      method: 'POST', cookie, body: JSON.stringify({ topics: ['Machine Learning', 'mathematics', 'technology'] }),
-    });
-    expect(onboarding.status).toBe(200);
-    expect((await (await call('/api/me', { cookie })).json()).user.hasOnboarding).toBe(true);
+  test('the "Category:" prefix works, and loading twice adds new articles, not duplicates', async () => {
+    const { cookie } = await adminCookie();
+    const { json: { collection } } = await call('/api/admin/collections', { cookie, body: { name: 'Law' } });
+    const add = async (seedValue: string) => {
+      const response = await call(`/api/admin/collections/${collection.id}/items`, { cookie, body: { seedType: 'category', seedValue } });
+      expect(response.status).toBe(202);
+      await drainJobs();
+      return (await call(`/api/admin/jobs/${response.json.job.id}`, { cookie })).json.job;
+    };
+    const first = await add('Category:Roman law');
+    expect(first.status).toBe('done');
+    expect(first.result.linked).toBeGreaterThanOrEqual(30);
+    await add('roman law');
+    expect(scalar('select count(*) from collection_sources')).toBe(2 - 1);
+    const total = scalar('select count(*) from seed_collection_items');
+    expect(total).toBeGreaterThan(first.result.linked);
+    expect(scalar('select count(distinct content_item_id) from seed_collection_items')).toBe(total);
 
-    const feed = await (await call('/api/feed?count=5', { cookie })).json();
-    expect(feed.posts).toHaveLength(1);
-    expect(feed.inventory).toEqual({
-      eligible: 1,
-      unseen: 1,
-      refillAttempted: false,
-      refillAdded: 0,
-      refillPending: false,
-      refillFailed: false,
-    });
-    expect(feed.posts[0].explanation).toMatchObject({ matchedTopics: ['machine learning'], collections: ['AI'] });
+    // Curated articles reach a reader who has chosen no topics.
+    const { cookie: readerCookie } = await reader('a@example.com');
+    const { items } = (await call('/api/feed?count=5', { cookie: readerCookie })).json;
+    expect(items).toHaveLength(5);
+    expect(items[0]).toMatchObject({ collections: ['Law'], why: { deal: { kind: 'library', deck: null } } });
+    await call(`/api/admin/collections/${collection.id}/publish`, { cookie, body: { active: false } });
+    expect((await call('/api/feed', { cookie: readerCookie })).json.items).toHaveLength(0);
+  });
 
-    const impression = db.query('select explanation, score_breakdown, clicked, liked from recommendation_impressions').get() as any;
-    expect(typeof JSON.parse(impression.explanation)).toBe('object');
-    expect(JSON.parse(impression.score_breakdown).final).toBe(feed.posts[0].scoreBreakdown.final);
-    expect(await loadServedTopicCounts(adminId)).toEqual({ 'machine learning': 1 });
+  test('failed jobs can be retried', async () => {
+    const { cookie } = await adminCookie();
+    db.run(`insert into jobs (id, type, dedupe_key, status, attempts) values ('j1', 'refresh_views', 'refresh_views', 'failed', 6)`);
+    const retried = await call('/api/admin/jobs/j1/retry', { method: 'POST', cookie });
+    expect(retried.json.job.status).toBe('queued');
+    await drainJobs();
+    expect((await call('/api/admin/jobs', { cookie })).json.counts).toEqual({ queued: 0, running: 0, failed: 0 });
+  });
+});
 
-    // Impressions older than 7 days drop out of the served-topic window.
-    db.run(`update recommendation_impressions set created_at = '2000-01-01T00:00:00.000000Z'`);
-    expect(await loadServedTopicCounts(adminId)).toEqual({});
+test('no route shows one member anything about another', async () => {
+  const a = await reader('a@example.com');
+  const b = await reader('b@example.com');
+  await call('/api/me', { method: 'PATCH', cookie: a.cookie, body: { name: 'Private Name' } });
+  await call('/api/decks', { cookie: a.cookie, body: { key: 'my private subject', label: 'Hidden label' } });
+  await call('/api/preferences', { method: 'PATCH', cookie: a.cookie, body: { wildRate: 0 } });
+  await call('/api/decks', { cookie: b.cookie, body: { key: 'Category:Tiny category' } });
+  await drainJobs();
+  const [saved, muted, queued] = (await call('/api/feed?count=3', { cookie: a.cookie })).json.items;
+  await call(`/api/articles/${saved.id}/save`, { method: 'PUT', cookie: a.cookie });
+  await call(`/api/articles/${muted.id}/dismiss`, { method: 'PUT', cookie: a.cookie, body: { reason: 'topic_now' } });
+  await call(`/api/articles/${queued.id}/queue`, { method: 'PUT', cookie: a.cookie });
+  await call('/api/feed/events', { cookie: a.cookie, body: { events: [
+    { articleId: saved.id, type: 'viewed', visibleMs: 2000 }, { articleId: saved.id, type: 'read', readId: 'opening-1', activeMs: 60_000 },
+  ] } });
+  const tables = ['user_article_states', 'user_topics', 'mutes', 'feed_queue', 'reading_sessions', 'user_profiles', 'sessions'];
+  const ofA = () => JSON.stringify(tables.map((table) => db.query(`select * from ${table} where user_id = ?`).all(a.id)));
+  const before = ofA();
+  const { decks: [deck], mutes: [mute] } = (await call('/api/decks', { cookie: a.cookie })).json;
+  const own = (await call('/api/me/export', { cookie: a.cookie })).json;
+  expect(JSON.stringify(own)).toContain(saved.id); // What the sweep looks for is really there.
 
-    for (const eventType of ['click', 'like']) {
-      const response = await call('/api/feed/engagement', {
-        method: 'POST', cookie, body: JSON.stringify({ contentItemId: '233488', eventType, dwellSeconds: 30 }),
-      });
-      expect(response.status).toBe(200);
+  const secrets = [a.id, 'a@example.com', 'Private Name', 'private subject', 'Hidden label', deck.id, mute.id, ...[saved, muted, queued].map((item: any) => `"${item.id}"`)];
+  const paths = new Map(app.routes.filter((route) => route.path.startsWith('/api/') && !route.path.includes('*') && route.method !== 'ALL').map((route) => [`${route.method} ${route.path}`, route]));
+  for (const { method, path } of paths.values()) {
+    if (/logout|sign-out/.test(path) || (method === 'DELETE' && path === '/api/me')) continue;
+    for (const id of path.includes(':id') ? [saved.id, deck.id, mute.id, a.id] : ['']) {
+      const url = path.replace(':id', id) + (path.endsWith('/search') ? '?q=private' : path.endsWith('/stats') ? '?since=2020-01-01' : '');
+      const { status, json } = await call(url, { method, cookie: b.cookie, body: method === 'GET' ? undefined : { adjust: 'more' } });
+      if (id) expect([method, url, status >= 400 || method === 'DELETE']).toEqual([method, url, true]);
+      const text = JSON.stringify(json);
+      expect([method, url, secrets.filter((secret) => text.includes(secret))]).toEqual([method, url, []]);
     }
-    expect(db.query('select clicked, liked from recommendation_impressions').get()).toEqual({ clicked: 1, liked: 1 });
-    const profile = db.query('select topic_weights from user_profiles where user_id = ?').get(adminId) as any;
-    expect(JSON.parse(profile.topic_weights)['data science']).toBeCloseTo(3.5);
+  }
+  expect(ofA()).toBe(before);
+});
 
-    const exhausted = await (await call('/api/feed?count=5', { cookie })).json();
-    expect(exhausted.posts).toEqual([]);
-    expect(exhausted.inventory).toEqual({
-      eligible: 1,
-      unseen: 0,
-      refillAttempted: false,
-      refillAdded: 0,
-      refillPending: false,
-      refillFailed: false,
-    });
+test('analytics: readers see their own activity, admins see totals only', async () => {
+  const a = await reader('a@example.com');
+  const b = await reader('b@example.com');
+  await call('/api/preferences/topics', { method: 'PUT', cookie: a.cookie, body: { topics: ['black holes'] } });
+  await drainJobs();
+  const [item] = (await call('/api/feed?count=1', { cookie: a.cookie })).json.items;
+  await call('/api/feed/events', { cookie: a.cookie, body: { events: [{ articleId: item.id, type: 'viewed', visibleMs: 2000 }, { articleId: item.id, type: 'opened' }] } });
 
-    const missing = await call('/api/feed/engagement', {
-      method: 'POST', cookie, body: JSON.stringify({ contentItemId: 'nope', eventType: 'click' }),
-    });
-    expect(missing.status).toBe(404);
-  });
+  const own = (await call('/api/analytics/me/summary', { cookie: a.cookie })).json;
+  expect(own.summary).toEqual({ impressions: 1, clicks: 1, likes: 0 });
+  expect(own.recentRecommendations[0]).toMatchObject({ title: item.title, clicked: true, explanation: { kind: 'deck', deck: 'black holes' } });
+  expect((await call('/api/analytics/me/summary', { cookie: b.cookie })).json.summary.impressions).toBe(0);
 
-  test('personal and admin analytics match the fixture', async () => {
-    const adminCookie = await register('admin@example.com');
-    const userCookie = await register('reader@example.com');
-    const adminId = userId('admin@example.com');
-    const readerId = userId('reader@example.com');
-    seedContent(adminId);
-
-    const insert = db.query(`insert into recommendation_impressions
-      (id, user_id, content_item_id, request_id, rank_position, final_score, explanation, clicked, liked, created_at)
-      values (?, ?, '233488', 'r', 1, 0.5, ?, ?, ?, ?)`);
-    insert.run('i1', adminId, toJson({ reason: 'first' }), 1, 0, '2026-01-01T00:00:00.000001Z');
-    insert.run('i2', adminId, toJson({ reason: 'second' }), 1, 1, '2026-01-02T00:00:00.000000Z');
-    insert.run('i3', readerId, toJson({ reason: 'third' }), 0, 0, '2026-01-03T00:00:00.000000Z');
-
-    const personal = await (await call('/api/analytics/me/summary', { cookie: adminCookie })).json();
-    expect(personal.summary).toEqual({ impressions: 2, clicks: 2, likes: 1 });
-    expect(personal.recentRecommendations.map((row: any) => row.explanation.reason)).toEqual(['second', 'first']);
-    expect(personal.recentRecommendations[0]).toMatchObject({ clicked: true, liked: true, title: 'Machine learning' });
-
-    expect((await call('/api/analytics/admin/overview', { cookie: userCookie })).status).toBe(403);
-    const overview = await (await call('/api/analytics/admin/overview', { cookie: adminCookie })).json();
-    expect(overview.funnel).toEqual({ impressions: 3, clicks: 2, likes: 1 });
-    expect(overview.inventory).toEqual({ curated_items: 1, recommendable_items: 1, collections: 1 });
-    expect(overview.collections).toEqual([{ collection_name: 'AI', impressions: 3, clicks: 2, likes: 1 }]);
-    expect(overview.recentRecommendations[0]).toMatchObject({ email: 'reader@example.com', clicked: false, liked: false });
-  });
-
-  test('admin collections create, list and publish', async () => {
-    const cookie = await register('admin@example.com');
-    const created = await (await call('/api/admin/collections', { method: 'POST', cookie, body: JSON.stringify({ name: 'Math' }) })).json();
-    expect(created.collection).toMatchObject({ name: 'Math', active: true });
-
-    const published = await (await call(`/api/admin/collections/${created.collection.id}/publish`, {
-      method: 'POST', cookie, body: JSON.stringify({ active: false }),
-    })).json();
-    expect(published.collection).toEqual({ id: created.collection.id, active: false });
-
-    const listed = await (await call('/api/admin/collections', { cookie })).json();
-    expect(listed.collections).toEqual([{ id: created.collection.id, name: 'Math', description: '', active: false, item_count: 0 }]);
-  });
+  const login = await call('/api/auth/login', { body: { email: 'admin@example.com', password: 'correct-horse' } });
+  const overview = await call('/api/analytics/admin/overview', { cookie: login.headers.getSetCookie().map((cookie) => cookie.split(';')[0]).join('; ') });
+  expect(overview.json.funnel).toEqual({ impressions: 1, clicks: 1, likes: 0 });
+  expect(JSON.stringify(overview.json)).not.toContain('a@example.com');
 });

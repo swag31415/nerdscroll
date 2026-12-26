@@ -1,148 +1,53 @@
-import type { AuthenticatedUser } from '../types';
 import { db } from '../utils/db';
 import { parseJsonValue } from '../utils/json';
+import { ELIGIBLE } from './ingestion';
+import { loadTaste } from './taste';
 
-type RecommendationRow = {
-  title: string;
-  created_at: string;
-  final_score: number;
-  explanation: string;
-  clicked: number;
-  liked: number;
-};
+type Funnel = { impressions: number; clicks: number; likes: number };
+const FUNNEL = `count(*) as impressions, count(*) filter (where clicked = 1) as clicks, count(*) filter (where liked = 1) as likes`;
 
-function toRecommendation<T extends RecommendationRow>(row: T) {
+/** Today's analytics page shows the deck as plain text. */
+function describe(json: string) {
+  const { deck, ...rest } = parseJsonValue<{ deck?: { label: string } | null }>(json, {});
+  return { ...rest, deck: deck?.label ?? null };
+}
+
+export function getUserAnalytics(userId: string) {
+  const recent = db.query<{ title: string; created_at: string; final_score: number; explanation: string; clicked: number; liked: number }, [string]>(`
+    select ci.title, ri.created_at, ri.final_score, ri.explanation, ri.clicked, ri.liked
+    from recommendation_impressions ri join content_items ci on ci.id = ri.content_item_id
+    where ri.user_id = ? order by ri.created_at desc limit 20
+  `).all(userId);
   return {
-    ...row,
-    explanation: parseJsonValue<{ reason?: string }>(row.explanation, {}),
-    clicked: row.clicked === 1,
-    liked: row.liked === 1,
+    topInterests: [...loadTaste(userId).liked.values()]
+      .sort((a, b) => b.strength - a.strength).slice(0, 8)
+      .map((interest) => ({ topic: interest.label, weight: interest.strength })),
+    summary: db.query<Funnel, [string]>(`select ${FUNNEL} from recommendation_impressions where user_id = ?`).get(userId)!,
+    recentRecommendations: recent.map((row) => ({
+      ...row, explanation: describe(row.explanation), clicked: row.clicked === 1, liked: row.liked === 1,
+    })),
   };
 }
 
-export async function getUserAnalytics(user: AuthenticatedUser) {
-  const [profileRow, summaryRow, recommendationRows] = await Promise.all([
-    db.query<{
-      topic_weights: string;
-      keyword_weights: string;
-    }, [string]>(`
-      select topic_weights, keyword_weights
-      from user_profiles
-      where user_id = ?
-      limit 1
-    `).get(user.id),
-    db.query<{
-      impressions: number;
-      clicks: number;
-      likes: number;
-    }, [string]>(`
-      select
-        count(*) as impressions,
-        count(*) filter (where clicked = 1) as clicks,
-        count(*) filter (where liked = 1) as likes
-      from recommendation_impressions
-      where user_id = ?
-    `).get(user.id),
-    db.query<RecommendationRow, [string]>(`
-      select
-        ci.title,
-        ri.created_at,
-        ri.final_score,
-        ri.explanation,
-        ri.clicked,
-        ri.liked
-      from recommendation_impressions ri
-      join content_items ci on ci.id = ri.content_item_id
-      where ri.user_id = ?
-      order by ri.created_at desc
-      limit 20
-    `).all(user.id),
-  ]);
-
-  const profile = {
-    topic_weights: parseJsonValue<Record<string, number>>(profileRow?.topic_weights, {}),
-    keyword_weights: parseJsonValue<Record<string, number>>(profileRow?.keyword_weights, {}),
-  };
-  const summary = summaryRow || { impressions: 0, clicks: 0, likes: 0 };
-
+/** Totals only: an admin does not see which reader read what. */
+export function getAdminOverview() {
   return {
-    topInterests: Object.entries(profile.topic_weights)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([topic, weight]) => ({ topic, weight })),
-    keywordSignals: Object.entries(profile.keyword_weights)
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 8)
-      .map(([keyword, weight]) => ({ keyword, weight })),
-    summary,
-    recentRecommendations: recommendationRows.map(toRecommendation),
-  };
-}
-
-export async function getAdminOverview() {
-  const [funnelRow, inventoryRow, collectionRows, recommendationRows] = await Promise.all([
-    db.query<{
-      impressions: number;
-      clicks: number;
-      likes: number;
-    }, []>(`
+    funnel: db.query<Funnel, []>(`select ${FUNNEL} from recommendation_impressions`).get()!,
+    inventory: db.query<{ curated_items: number; recommendable_items: number; collections: number; articles: number }, []>(`
       select
-        count(*) as impressions,
-        count(*) filter (where clicked = 1) as clicks,
-        count(*) filter (where liked = 1) as likes
-      from recommendation_impressions
-    `).get(),
-    db.query<{
-      curated_items: number;
-      recommendable_items: number;
-      collections: number;
-    }, []>(`
-      select
-        count(distinct sci.content_item_id) as curated_items,
-        count(distinct ci.id) filter (where ci.is_published = 1) as recommendable_items,
-        count(distinct sc.id) as collections
-      from seed_collection_items sci
-      left join content_items ci on ci.id = sci.content_item_id
-      left join seed_collections sc on sc.id = sci.collection_id
-    `).get(),
-    db.query<{
-      collection_name: string;
-      impressions: number;
-      clicks: number;
-      likes: number;
-    }, []>(`
-      select
-        sc.name as collection_name,
-        count(ri.id) as impressions,
-        count(ri.id) filter (where ri.clicked = 1) as clicks,
-        count(ri.id) filter (where ri.liked = 1) as likes
+        (select count(distinct content_item_id) from seed_collection_items) as curated_items,
+        (select count(distinct ci.id) from seed_collection_items sci join content_items ci on ci.id = sci.content_item_id
+          where ${ELIGIBLE}) as recommendable_items,
+        (select count(*) from seed_collections) as collections,
+        (select count(*) from content_items ci where ${ELIGIBLE}) as articles
+    `).get()!,
+    collections: db.query<Funnel & { collection_name: string }, []>(`
+      select sc.name as collection_name, count(ri.id) as impressions,
+        count(ri.id) filter (where ri.clicked = 1) as clicks, count(ri.id) filter (where ri.liked = 1) as likes
       from seed_collections sc
       left join seed_collection_items sci on sci.collection_id = sc.id
       left join recommendation_impressions ri on ri.content_item_id = sci.content_item_id
-      group by sc.name
-      order by impressions desc, sc.name asc
+      group by sc.id order by impressions desc, sc.name
     `).all(),
-    db.query<RecommendationRow & { email: string }, []>(`
-      select
-        u.email,
-        ci.title,
-        ri.created_at,
-        ri.final_score,
-        ri.explanation,
-        ri.clicked,
-        ri.liked
-      from recommendation_impressions ri
-      join users u on u.id = ri.user_id
-      join content_items ci on ci.id = ri.content_item_id
-      order by ri.created_at desc
-      limit 50
-    `).all(),
-  ]);
-
-  return {
-    funnel: funnelRow || { impressions: 0, clicks: 0, likes: 0 },
-    inventory: inventoryRow || { curated_items: 0, recommendable_items: 0, collections: 0 },
-    collections: collectionRows,
-    recentRecommendations: recommendationRows.map(toRecommendation),
   };
 }

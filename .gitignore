@@ -1,5 +1,7 @@
 node_modules/
 .env
+.env.*
+!.env.pilot.example
 *.log
 .DS_Store
 bun.lockb
@@ -10,3 +12,6 @@ data/
 backend/data/
 .pilot-data/
 *.sqlite*
+.pilot-backups/
+test-results/
+playwright-report/

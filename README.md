@@ -1,195 +1,168 @@
 # nerdscroll
 
-A multi-user Wikipedia recommendation product with session auth, a SQLite-backed content/event model, admin-curated seed collections, a content-based feed, and an analytics page that explains what was recommended and why.
+An endless feed of Wikipedia articles, ranked for each reader. Pick topics and the feed fills itself. Every card can say exactly
+why it is there.
 
-## Features
+- **Backend**: Bun and Hono, with SQLite (`bun:sqlite`) as the system of record
+- **Background work**: a durable job queue in the same SQLite file, run inside the server process
+- **Cache**: Redis, for topic search only. The app runs without it
+- **Frontend**: Preact and TypeScript, bundled by Bun into static files that the backend serves. It installs to a phone's Home Screen
+- **Source**: the Wikipedia Action API
 
-- **Multi-user auth**: Email/password accounts with session cookies and admin role support
-- **Durable system of record**: A Nerdscroll-owned SQLite file (`bun:sqlite`) stores users, profiles, collections, content, impressions, and engagement events
-- **Curated ingestion**: Admins create collections, ingest seed articles/categories from Wikipedia, and publish content globally
-- **Content-based ranking**: Feed ranks published content against per-user topic and keyword weights
-- **Analytics**: Personal transparency page plus admin funnel/inventory/collection performance views
+Originally derived from [Xikipedia](https://github.com/rebane2001/xikipedia) by rebane2001.
 
-## Architecture
+The full HTTP contract is in [docs/api.md](docs/api.md). `IMPLEMENTATION_PLAN.md` describes an earlier Redis-only prototype and is
+kept for history.
 
-- **Backend**: Bun + Hono
-- **System of record**: SQLite via `bun:sqlite` (WAL mode, schema versioned with `PRAGMA user_version`)
-- **Cache / rate-limited integration support**: Redis + queued Wikipedia fetches
-- **Frontend**: Static vanilla JS (`index.html` + `analytics.html`)
-- **External API**: Wikipedia MediaWiki Action API
-
-## Quick Start
-
-### Prerequisites
-
-- [Bun](https://bun.sh/) (v1.0+)
-- Redis (v7+)
-
-### Development Setup
-
-The pilot serves the frontend and API from one origin. It never needs a second
-static server or cross-origin cookie configuration.
-
-1. Create a pilot-only database outside the imported `data/` directory, then
-   start Redis and the app from the repository root:
-   ```bash
-   mkdir -p .pilot-data
-   export SQLITE_PATH="$PWD/.pilot-data/nerdscroll.sqlite"
-   export REDIS_URL=redis://localhost:6390
-   export PORT=3090
-   export ADMIN_EMAILS=existing-admin@example.com
-   cd backend && bun install && bun run start
-   ```
-   For the repeatable managed local stack, use the Compose instructions below
-   instead; it sets the container paths and uses host port `3090`.
-
-2. Open `http://localhost:3090/`. The health check is
-   `http://localhost:3090/api/health`.
-
-### Docker Setup
+## Local development
 
 ```bash
-export ADMIN_EMAILS=existing-admin@example.com
+cd frontend
+bun install
+bun run build                            # writes frontend/dist; `bun run dev` rebuilds on every change
+
+cd ../backend
+bun install
+export SQLITE_PATH=/tmp/nerdscroll-dev.sqlite ADMIN_EMAILS=admin@example.com REGISTRATION_MODE=open
+bun run create-admin admin@example.com   # reads the password from stdin
+bun run dev                              # http://localhost:3000
+```
+
+Session cookies are `Secure` only when `NODE_ENV=production`, so plain `http://localhost` works here. If you run the Compose stack
+and open it over plain HTTP, Chrome and Firefox accept `Secure` cookies on `localhost`; for Safari, or another host name, set
+`COOKIE_SECURE=false`. Never do that for a public deployment.
+
+## Docker
+
+Put the settings from `.env.pilot.example` in a gitignored `.env` or the stack's private environment, then:
+
+```bash
 docker compose up --build -d
 curl --fail http://localhost:3090/api/health
 ```
 
-This starts:
-- Frontend and backend together at `http://localhost:3090`
-- Redis at `localhost:6390`
-- SQLite at `./.pilot-data/nerdscroll.sqlite` (bind-mounted into the backend at `/app/pilot-data`); this deliberately leaves the imported `data/nerdscroll.sqlite` untouched.
+Both ports are published on `127.0.0.1` only. Reach the app from elsewhere through a tunnel or reverse proxy on the same machine.
+Data lives in `./.pilot-data/`.
 
-`ADMIN_EMAILS` is intentionally required: use the email of an existing owner;
-this project does not create or disclose an admin password. To stop the pilot,
-run `docker compose down`. Its durable pilot state stays in `.pilot-data/`;
-copy that file before a destructive migration or discard that directory to reset
-the pilot. The imported `data/nerdscroll.sqlite` is never mounted.
-
-## API Endpoints
-
-### Health Check
-```
-GET /api/health
-```
-
-### Auth
-```
-POST /api/auth/register
-POST /api/auth/login
-POST /api/auth/logout
-GET /api/me
-```
-
-### Feed / preferences
-```
-POST /api/preferences/onboarding
-GET /api/feed?count=10
-POST /api/feed/engagement
-```
-
-### Analytics
-```
-GET /api/analytics/me/summary
-GET /api/analytics/admin/overview
-```
-
-### Admin curation
-```
-GET /api/admin/collections
-POST /api/admin/collections
-POST /api/admin/collections/:id/items
-POST /api/admin/collections/:id/publish
-```
+Do not open the live database file from macOS while the container runs, not even to read it. File locks do not cross the Docker
+mount, so SQLite can truncate a log the app is still using. Run commands inside the container, or look at a backup.
 
 ## Configuration
 
-Environment variables:
+| Variable | Default | Purpose |
+|---|---|---|
+| `ADMIN_EMAILS` | none; Compose requires it | Reserved admin addresses, comma-separated. Nobody can register them; only `create-admin` can |
+| `REDIS_PASSWORD` | none; Compose requires it | Redis password. Use letters and digits |
+| `WIKIMEDIA_CONTACT` | none | A URL or address for the `User-Agent`, sent to Wikimedia with every request |
+| `WIKIMEDIA_REQUESTS_PER_MINUTE` | 120 with a contact, 8 without | Wikimedia allows 200 and 10 |
+| `REGISTRATION_MODE` | `open` | `open`, `invite` or `closed` |
+| `COOKIE_SECURE` | true in production | See above |
+| `TRUSTED_CLIENT_IP_HEADER` | none; `cf-connecting-ip` in Compose | Header holding the client address, believed only from a local peer |
+| `SQLITE_PATH` | `./data/nerdscroll.sqlite` | Database file |
+| `REDIS_URL` | `redis://localhost:6379` | |
+| `PORT` | `3000` | |
+| `FRONTEND_ORIGIN` | `http://localhost:3000` | The one other origin allowed to call the API |
+| `STARTER_SEED_ARTICLES` | `20` | Articles fetched for each starter topic on first start. 0 turns seeding off |
+| `TOPIC_INITIAL_ARTICLES` | `60` | Articles fetched when a reader picks a topic |
+| `CATEGORY_SEED_FETCH_LIMIT` | `30` | Articles per category added to a collection |
+| `CONTENT_REFRESH_DAYS` | `90` | Age at which stored articles are fetched again |
+| `JOB_WORKER_ENABLED` | `true` | Runs background jobs in this process |
+| `BACKUP_DIR` | none, so backups are off | Where nightly backups go. Compose mounts `/app/backups` |
+| `BACKUP_HOUR_UTC`, `BACKUP_KEEP` | `9`, `14` | Backup hour, and how many to keep |
 
-- `PORT`: Server port (default: 3000; Compose maps it to host port 3090)
-- `SQLITE_PATH`: SQLite database file (default: `./data/nerdscroll.sqlite`, relative to the working directory; gitignored)
-- `REDIS_URL`: Redis connection URL
-- `FRONTEND_ORIGIN`: Allowed frontend origin for cookie-backed CORS (Compose: `http://localhost:3090`)
-- `ADMIN_EMAILS`: Comma-separated admin email allowlist
-- `WIKIPEDIA_QUEUE_CONCURRENCY`: Max concurrent Wikipedia API requests (default: 10)
-- `CATEGORY_SEED_FETCH_LIMIT`: Max articles pulled when ingesting a category
-- `FEED_BATCH_DEFAULT_SIZE`: Default posts per batch
+A value that does not make sense stops the server at startup.
 
-## Recommender Overview
+## How it works
 
-1. Admin seeds active collections from Wikipedia article titles or categories.
-2. Ingestion stores content metadata plus extracted topics/keywords in SQLite.
-3. User onboarding writes explicit interests into a durable profile.
-4. Feed scoring combines relevance, engagement alignment, quality, novelty, and exploration.
-5. Every served item becomes a durable impression row, and every click/like becomes a user event plus profile update.
+1. Choosing a topic queues a job. The worker walks the topic's source (a category tree, a search or a broad subject) 20 articles at a
+   time. Articles and the position in the source are saved together, so a crash repeats a batch but never skips one.
+2. Stubs, disambiguation pages and articles without a real summary are skipped, and the reasons counted. Images are kept only with a
+   known licence, along with their credit.
+3. Later jobs add 30-day view counts. Cards show how these compare with all of Wikipedia, but the score ignores them.
+4. The feed deals unseen articles into an append-only list per session, which keeps pages stable. A reader's decks take turns by
+   weight, and some cards are wild cards from starter decks they do not follow. Decks that run low are topped up.
+5. The score is a plain sum of terms, each with its evidence, and picks which card a deck deals.
+6. Only a card that was on screen for a second counts as seen. Saving an article, or reading it here for 30 seconds, teaches the feed.
 
-## Project Structure
+[docs/api.md](docs/api.md) has the exact numbers.
 
+Every Wikimedia call shares one per-minute budget with at most three connections, stops completely when told to slow down, and uses
+`maxlag` for background work.
+
+## Accounts
+
+Anyone can sign up with an email and password. Emails are not verified. Each client address can make 10 accounts a day, and the whole
+site 200. Admins can make invite codes, which expire after 14 days and still work when the site-wide cap is reached. Set
+`REGISTRATION_MODE=invite` to require a code, or `closed` to stop sign-ups. The app sends no email. When someone
+forgets their password, an admin makes a one-time reset link and passes it on. An admin who is locked out makes one on the server:
+
+```bash
+docker compose exec backend bun run reset-link admin@example.com
 ```
-backend/
-├── src/
-│   ├── routes/          # API endpoints
-│   ├── services/        # Business logic
-│   ├── middleware/      # Validation
-│   ├── utils/           # Helpers
-│   └── types/           # TypeScript types
-├── tests/
-│   └── smoke/           # Integration tests
-├── package.json
-└── .env
 
-frontend/
-├── index.html
-├── style.css
-├── app.js
-└── api.js
+A reset link lets whoever holds it into the account, so admins can take over any account. Readers can change their password, export
+their data and delete their account through the API.
+
+## Frontend
+
+`frontend/src` holds the app: `screens/` has one file per screen, `api.ts` the client for [docs/api.md](docs/api.md), and `words.ts` every
+sentence built from data. `frontend/public` is copied as it is. Scripts and styles get hashed names, so browsers may keep them forever.
+
+- **Icon**: `frontend/scripts/make-icons.sh icon.png [mascot-cutout.png]` rebuilds every icon, and the mascot picture used in the app,
+  from one square PNG. It needs `ffmpeg`.
+- **Fonts**: Archivo, Literata and JetBrains Mono are served from `frontend/public/fonts` with their licences (SIL Open Font License).
+- **Security policy**: scripts, styles and fonts load only from this server. Pictures may also come from Wikimedia.
+- **Offline**: a service worker keeps the app itself. The last 50 cards dealt, with their photos, stay on the device until sign-out.
+
+## Schema migrations
+
+Migrations run at startup in one transaction. Before changing an existing database, the server writes a consistent snapshot next to
+it: `<database>.pre-v<version>-<time>.bak`. Older versions of the app refuse a newer schema, so rolling back the code also means
+restoring that snapshot.
+
+## Backups
+
+Nightly backups are off until `BACKUP_DIR` is set. Each one is a consistent snapshot (`VACUUM INTO`), checked before older ones are
+removed. They contain password hashes and sessions, so keep them private, and copy some to another disk.
+
+```bash
+docker compose exec backend bun run backup /app/backups       # now, while running
+
+docker compose stop backend                                   # restore
+docker compose run --rm backend bun run restore /app/backups/nerdscroll-2026-01-31.sqlite /app/pilot-data/nerdscroll.sqlite
+docker compose start backend
 ```
+
+Restore checks the backup, refuses to run while the app has the database open, and keeps the replaced file beside it.
 
 ## Testing
 
-### Unit Tests
-
-Run the content-ranking unit suite:
-
 ```bash
 cd backend
-bun run test
+bun run test        # unit and API tests: temporary database, fake Wikimedia, no Redis
 bun run typecheck
+bunx playwright install chromium && bun run test:e2e   # builds the frontend, then every flow in a browser, with axe
+bun audit
 ```
 
-Tests run against a throwaway SQLite file: `backend/bunfig.toml` preloads `tests/setup.ts`, which points
-`SQLITE_PATH` at a fresh temp directory before any app module loads.
+No automated test calls Wikipedia.
 
-### Importing the Oct 12 Postgres snapshot
+`bun run scripts/sample-popularity.ts 1000` measures a new random sample of Wikipedia articles for the popularity percentiles. It is
+slow on purpose. Paste its output into `src/services/popularity.ts`.
+
+## Postgres snapshot import
 
 `backend/scripts/import-postgres-snapshot.ts` is the one-time importer from the retired Postgres
 system of record. It verifies the dump hash and row counts against `audit.json`, converts types
 (double-encoded JSON, `+00` timestamps, booleans), skips expired sessions, checks per-table content
 hashes, and writes a manifest. It refuses to overwrite an existing target unless `--backup-existing`
-is passed, and leaves no file behind on failure.
+is passed, and leaves no file behind on failure. The result has schema v1; the app migrates it on its next start.
 
 ```bash
 bun run backend/scripts/import-postgres-snapshot.ts \
   --source <audit sqlite> --audit <audit.json> --dump <nerdscroll.dump> \
   --target data/nerdscroll.sqlite --manifest data/import-manifest.json
 ```
-
-### Manual Testing
-
-1. Sign in with an existing account whose email is listed in `ADMIN_EMAILS`.
-2. Open `analytics.html`, create a collection, and ingest an article or category.
-3. Open `index.html`, onboard with 3-10 interests, and load the feed.
-4. Click and like items, then return to analytics to inspect the recommendation log.
-
-### Health Check
-
-```bash
-curl http://localhost:3090/api/health
-```
-
-## Notes
-
-- The previous Redis-only prototype routes/services remain in the repo for reference, but the active app path is the new `/api/auth`, `/api/feed`, `/api/preferences`, `/api/admin`, and `/api/analytics` surface.
-- Content ingestion is synchronous in this first implementation slice; a dedicated worker is still the next logical hardening step.
 
 ## License
 

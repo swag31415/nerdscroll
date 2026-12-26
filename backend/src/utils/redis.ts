@@ -1,43 +1,35 @@
 import Redis from 'ioredis';
+import { env } from '../config';
 import { logger } from './logger';
 
-const redisUrl = process.env.REDIS_URL || 'redis://localhost:6379';
-const redisPassword = process.env.REDIS_PASSWORD || '';
-
-export const redis = new Redis(redisUrl, {
-  password: redisPassword || undefined,
-  retryStrategy(times: number) {
-    const delay = Math.min(times * 50, 2000);
-    logger.warn(`Redis connection retry attempt ${times}, waiting ${delay}ms`);
-    return delay;
-  },
-  maxRetriesPerRequest: 3,
+// Redis is only a cache for topic search. Commands fail fast when it is down so
+// requests fall through to the source instead of waiting for a reconnect.
+export const redis = new Redis(env.redisUrl, {
+  password: env.redisPassword || undefined,
+  retryStrategy: (attempt) => Math.min(attempt * 200, 10_000),
+  maxRetriesPerRequest: 1,
+  enableOfflineQueue: false,
+  commandTimeout: 1000,
 });
 
-redis.on('connect', () => {
-  logger.info('Redis connected successfully');
+let reportedDown = false;
+redis.on('ready', () => {
+  reportedDown = false;
+  logger.info('Redis connected');
+});
+redis.on('error', (error) => {
+  if (!reportedDown) logger.warn('Redis unavailable; continuing without cache', { message: error.message });
+  reportedDown = true;
 });
 
-redis.on('error', (err) => {
-  logger.error('Redis connection error:', err);
-});
-
-redis.on('close', () => {
-  logger.warn('Redis connection closed');
-});
-
-const TTL_90_DAYS = 90 * 24 * 60 * 60;
-
-export async function refreshUserTTL(userId: string): Promise<void> {
-  const keys = [
-    `user:${userId}:profile`,
-    `user:${userId}:candidates`,
-    `user:${userId}:seen`,
-    `user:${userId}:categories`
-  ];
-  const multi = redis.multi();
-  for (const key of keys) {
-    multi.expire(key, TTL_90_DAYS);
+export async function cached<T>(key: string, ttlSeconds: number, load: () => Promise<T>): Promise<T> {
+  try {
+    const hit = await redis.get(key);
+    if (hit) return JSON.parse(hit) as T;
+  } catch {
+    // Cache miss.
   }
-  await multi.exec();
+  const value = await load();
+  redis.set(key, JSON.stringify(value), 'EX', ttlSeconds).catch(() => {});
+  return value;
 }

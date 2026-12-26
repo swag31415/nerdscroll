@@ -1,53 +1,54 @@
-import { Hono } from 'hono';
-import { clearSessionCookie, readSessionId, setSessionCookie } from '../utils/auth';
-import { loginUser, logoutSession, registerUser } from '../services/auth';
+import { Hono, type Context } from 'hono';
+import { env } from '../config';
+import { resetPassword } from '../services/account';
+import { isEmail, loginUser, logoutSession, registerUser } from '../services/auth';
+import { clearSessionCookie, readDeviceToken, readSessionId, setDeviceCookie, setSessionCookie } from '../utils/auth';
+import { clientBucket } from '../utils/clientIp';
+import { invalid, nameField, readJson, stringField, type JsonObject } from '../utils/http';
 
 const auth = new Hono();
 
+function credentials(body: JsonObject) {
+  const { email, password } = body;
+  if (typeof email !== 'string' || typeof password !== 'string') throw invalid('email and password must be strings');
+  if (!isEmail(email.trim())) throw invalid('Enter a valid email address');
+  if (password.length < 1 || password.length > 1024) throw invalid('password must be 1-1024 characters');
+  return { email, password };
+}
+
+function signIn(c: Context, session: { sessionId: string; expiresAt: Date; deviceToken: string | null }) {
+  setSessionCookie(c, session.sessionId, session.expiresAt);
+  if (session.deviceToken) setDeviceCookie(c, session.deviceToken);
+  return c.json({ success: true });
+}
+
+auth.get('/registration', (c) => c.json({ mode: env.registrationMode }));
+
 auth.post('/register', async (c) => {
-  const body = await c.req.json();
-  const email = String(body.email || '').trim();
-  const password = String(body.password || '');
-
-  if (!email || !password || password.length < 8) {
-    return c.json({ error: 'Email and password (8+ chars) are required', code: 'INVALID_INPUT' }, 400);
-  }
-
-  try {
-    const { sessionId, expiresAt } = await registerUser(email, password);
-    setSessionCookie(c, sessionId, expiresAt);
-    return c.json({ success: true });
-  } catch (error) {
-    if ((error as Error).message === 'EMAIL_ALREADY_EXISTS') {
-      return c.json({ error: 'Email already exists', code: 'EMAIL_ALREADY_EXISTS' }, 409);
-    }
-    throw error;
-  }
+  const body = await readJson(c);
+  const { email, password } = credentials(body);
+  if (password.length < 8) throw invalid('password must be at least 8 characters');
+  const inviteCode = body.inviteCode ?? '';
+  if (typeof inviteCode !== 'string' || inviteCode.length > 100) throw invalid('inviteCode must be a string');
+  return signIn(c, await registerUser({ name: nameField(body, true), email, password, inviteCode, client: clientBucket(c) }));
 });
 
 auth.post('/login', async (c) => {
-  const body = await c.req.json();
-  const email = String(body.email || '').trim();
-  const password = String(body.password || '');
-
-  if (!email || !password) {
-    return c.json({ error: 'Email and password are required', code: 'INVALID_INPUT' }, 400);
-  }
-
-  try {
-    const { sessionId, expiresAt } = await loginUser(email, password);
-    setSessionCookie(c, sessionId, expiresAt);
-    return c.json({ success: true });
-  } catch (error) {
-    if ((error as Error).message === 'INVALID_CREDENTIALS') {
-      return c.json({ error: 'Invalid credentials', code: 'INVALID_CREDENTIALS' }, 401);
-    }
-    throw error;
-  }
+  const { email, password } = credentials(await readJson(c));
+  return signIn(c, await loginUser({ email, password, client: clientBucket(c), deviceToken: readDeviceToken(c) }));
 });
 
-auth.post('/logout', async (c) => {
-  await logoutSession(readSessionId(c.req.raw));
+/** Signs nobody in: the reader uses the new password next. */
+auth.post('/reset', async (c) => {
+  const body = await readJson(c);
+  const { newPassword } = body;
+  if (typeof newPassword !== 'string') throw invalid('newPassword must be a string');
+  await resetPassword(clientBucket(c), stringField(body, 'token', { max: 100 }), newPassword);
+  return c.json({ success: true });
+});
+
+auth.post('/logout', (c) => {
+  logoutSession(readSessionId(c.req.raw));
   clearSessionCookie(c);
   return c.json({ success: true });
 });
